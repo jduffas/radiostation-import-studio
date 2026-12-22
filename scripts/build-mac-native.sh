@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build-mac-native.sh — Construit l'app macOS native (Swift tray + Node.js bundlé)
 # Usage : ./scripts/build-mac-native.sh [arm64|x64]
-# Sortie : dist-native/RadioStation-CD-Ripper.dmg  (~150 Mo vs ~500 Mo avec Electron)
+# Sortie : dist-native/RadioStation-Import-Studio.dmg  (~150 Mo vs ~500 Mo avec Electron)
 set -euo pipefail
 
 ARCH="${1:-arm64}"
@@ -9,7 +9,7 @@ NODE_ARCH=$([ "$ARCH" = "arm64" ] && echo "arm64" || echo "x64")
 SWIFT_TARGET=$([ "$ARCH" = "arm64" ] && echo "arm64-apple-macos12.0" || echo "x86_64-apple-macos12.0")
 
 NODE_VERSION="22.11.0"
-APP_NAME="RadioStation CD Ripper"
+APP_NAME="RadioStation Import Studio"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$SCRIPT_DIR/.."
@@ -29,26 +29,44 @@ swiftc \
   -O \
   -target "$SWIFT_TARGET" \
   "$ROOT_DIR/swift-tray/App.swift" \
-  -o "$APP_BUNDLE/Contents/MacOS/RadioStationCDRipper" \
+  -o "$APP_BUNDLE/Contents/MacOS/RadioStationImportStudio" \
   -framework Cocoa \
   -framework WebKit
 
-# ── 2. Info.plist ──────────────────────────────────────────────────────────────
-cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
+# ── 2. Icône de l'app (.icns depuis icon.png, 512×512 source) ──────────────────
+echo "→ Génération de l'icône .icns..."
+ICONSET="$DIST_DIR/AppIcon.iconset"
+rm -rf "$ICONSET"
+mkdir -p "$ICONSET"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "$ROOT_DIR/icon.png" --out "$ICONSET/icon_${size}x${size}.png" > /dev/null
+  double=$((size * 2))
+  sips -z "$double" "$double" "$ROOT_DIR/icon.png" --out "$ICONSET/icon_${size}x${size}@2x.png" > /dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+rm -rf "$ICONSET"
+
+# ── 3. Info.plist ──────────────────────────────────────────────────────────────
+# Version lue depuis package.json (source de vérité unique, cf. version dans le menu tray/
+# main.js APP_VERSION) — était codée en dur à 1.0.0 ici, jamais mise à jour depuis.
+APP_VERSION=$(node -p "require('$ROOT_DIR/package.json').version")
+cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>fr.radiostation.cd-ripper</string>
+    <string>fr.radiostation.import-studio</string>
     <key>CFBundleName</key>
-    <string>RadioStation CD Ripper</string>
+    <string>RadioStation Import Studio</string>
     <key>CFBundleVersion</key>
-    <string>1.0.0</string>
+    <string>$APP_VERSION</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>$APP_VERSION</string>
     <key>CFBundleExecutable</key>
-    <string>RadioStationCDRipper</string>
+    <string>RadioStationImportStudio</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
@@ -61,10 +79,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
     <array>
         <dict>
             <key>CFBundleURLName</key>
-            <string>fr.radiostation.cd-ripper.pairing</string>
+            <string>fr.radiostation.import-studio.pairing</string>
             <key>CFBundleURLSchemes</key>
             <array>
-                <string>radiostation-cdripper</string>
+                <string>radiostation-importstudio</string>
             </array>
         </dict>
     </array>
@@ -72,7 +90,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
 </plist>
 PLIST
 
-# ── 3. Node.js bundlé ──────────────────────────────────────────────────────────
+# ── 4. Node.js bundlé ──────────────────────────────────────────────────────────
 echo "→ Téléchargement Node.js $NODE_VERSION ($NODE_ARCH)..."
 NODE_PKG="node-v${NODE_VERSION}-darwin-${NODE_ARCH}"
 curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_PKG}.tar.gz" -o /tmp/node.tar.gz
@@ -81,14 +99,26 @@ cp "/tmp/$NODE_PKG/bin/node" "$APP_BUNDLE/Contents/Resources/node"
 chmod +x "$APP_BUNDLE/Contents/Resources/node"
 rm -rf "/tmp/$NODE_PKG" /tmp/node.tar.gz
 
-# ── 4. main.js + dépendances prod ─────────────────────────────────────────────
+# ── 5. main.js + dépendances prod ─────────────────────────────────────────────
 echo "→ Installation dépendances production..."
 cp "$ROOT_DIR/main.js" "$APP_BUNDLE/Contents/Resources/"
+cp "$ROOT_DIR/vocal-precise.js" "$APP_BUNDLE/Contents/Resources/"
+cp "$ROOT_DIR/package.json" "$APP_BUNDLE/Contents/Resources/"
 cp -r "$ROOT_DIR/local-ui" "$APP_BUNDLE/Contents/Resources/"
+cp -r "$ROOT_DIR/models" "$APP_BUNDLE/Contents/Resources/"
 (cd "$ROOT_DIR" && npm ci --omit=dev --silent)
 cp -r "$ROOT_DIR/node_modules" "$APP_BUNDLE/Contents/Resources/"
 
-# ── 4b. Extraction binaires ffmpeg/ffprobe + shims minimalistes ───────────────
+# onnxruntime-node (analyse vocale précise) embarque les binaires de TOUTES les
+# plateformes (~260 Mo) : ne garder que darwin/$NODE_ARCH.
+ORT_BIN="$APP_BUNDLE/Contents/Resources/node_modules/onnxruntime-node/bin/napi-v6"
+if [ -d "$ORT_BIN" ]; then
+  find "$ORT_BIN" -mindepth 1 -maxdepth 1 -type d ! -name darwin -exec rm -rf {} +
+  find "$ORT_BIN/darwin" -mindepth 1 -maxdepth 1 -type d ! -name "$NODE_ARCH" -exec rm -rf {} +
+  echo "  onnxruntime élagué : $(du -sh "$ORT_BIN" | cut -f1) (darwin/$NODE_ARCH)"
+fi
+
+# ── 5b. Extraction binaires ffmpeg/ffprobe + shims minimalistes ───────────────
 echo "→ Extraction binaires ffmpeg/ffprobe (darwin-${NODE_ARCH})..."
 MODS="$APP_BUNDLE/Contents/Resources/node_modules"
 echo "  node_modules avant : $(du -sh "$MODS" | cut -f1)"
@@ -144,7 +174,7 @@ printf '{"name":"ffprobe-static","version":"3.1.0","main":"index.js"}\n' \
 
 echo "  node_modules après  : $(du -sh "$MODS" | cut -f1)"
 
-# ── 5. Signature ───────────────────────────────────────────────────────────────
+# ── 6. Signature ───────────────────────────────────────────────────────────────
 if [ "${APPLE_CERT_AVAILABLE:-false}" = "true" ]; then
   echo "→ Signature codesign..."
   # Trouver l'identité Developer ID Application dans la liste de recherche par défaut —
@@ -165,11 +195,18 @@ if [ "${APPLE_CERT_AVAILABLE:-false}" = "true" ]; then
   for BIN in "$MODS/_bins/ffmpeg" "$MODS/_bins/ffprobe"; do
     [ -f "$BIN" ] && codesign $CSFLAGS "$BIN" && echo "  signé : $BIN"
   done
+  # Tout autre binaire natif dans node_modules (ex. onnxruntime-node : .dylib + .node) : --deep
+  # ne les signe PAS de façon fiable pour des chemins arbitraires hors bundles/frameworks reconnus
+  # (constaté en CI : rejet notarisation "not signed with a valid Developer ID certificate" sur
+  # libonnxruntime*.dylib et onnxruntime_binding.node malgré --deep sur l'app) → signature explicite.
+  while IFS= read -r -d '' NATIVE_BIN; do
+    codesign $CSFLAGS "$NATIVE_BIN" && echo "  signé : $NATIVE_BIN"
+  done < <(find "$MODS" -type f \( -name '*.node' -o -name '*.dylib' \) -print0)
   # node : entitlement allow-jit requis pour le moteur V8
   codesign $CSFLAGS \
     --entitlements "$ROOT_DIR/entitlements.mac.plist" \
     "$APP_BUNDLE/Contents/Resources/node"
-  # App bundle (--deep pour les éventuels autres binaires natifs dans node_modules)
+  # App bundle (--deep en filet de sécurité pour le reste — plist, exécutable Swift, etc.)
   codesign --deep $CSFLAGS \
     --entitlements "$ROOT_DIR/entitlements.mac.plist" \
     "$APP_BUNDLE"
@@ -177,24 +214,49 @@ else
   echo "→ Signature ignorée (APPLE_CERT_AVAILABLE != true)"
 fi
 
-# ── 6. DMG ─────────────────────────────────────────────────────────────────────
+# ── 7. DMG — mise en page "glisser vers Applications" ───────────────────────────
+# dmgbuild (Python) plutôt que Finder/AppleScript : 2 échecs CI réels avec la recette classique
+# hdiutil RW + osascript (-1728 "Can't get disk" puis -2700 "introuvable" malgré attente et sans
+# -nobrowse) — le runner GitHub Actions macOS n'a manifestement pas de session Finder pilotable
+# de façon fiable pour cet usage. dmgbuild manipule le DS_Store et le fond directement via
+# hdiutil/SetFile, sans jamais passer par une automatisation Finder — cf. lecture de son code
+# source (aucune référence à Finder/osascript, contrairement à des outils comme create-dmg).
 echo "→ Création du DMG..."
-DMG_PATH="$DIST_DIR/RadioStation-CD-Ripper.dmg"
-hdiutil create -volname "$APP_NAME" \
-  -srcfolder "$APP_BUNDLE" \
-  -ov -format UDZO \
+DMG_PATH="$DIST_DIR/RadioStation-Import-Studio.dmg"
+# venv dédié plutôt que --user : évite toute question de politique "externally-managed-
+# environment" (PEP 668) du Python système du runner, sans dépendre d'un flag pip particulier.
+DMGBUILD_VENV="$DIST_DIR/.dmgbuild-venv"
+python3 -m venv "$DMGBUILD_VENV"
+"$DMGBUILD_VENV/bin/pip" install --quiet dmgbuild
+"$DMGBUILD_VENV/bin/python3" -m dmgbuild \
+  -s "$SCRIPT_DIR/dmg-settings.py" \
+  -D app="$APP_BUNDLE" \
+  -D app_name="$APP_NAME" \
+  -D background="$ROOT_DIR/resources/dmg-background.png" \
+  "$APP_NAME" \
   "$DMG_PATH"
 
-# ── 7. Notarisation (remplace le hook afterSign d'electron-builder + @electron/notarize) ───────
+# ── 8. Notarisation (remplace le hook afterSign d'electron-builder + @electron/notarize) ───────
 # Ignorée si les identifiants Apple ne sont pas fournis (build local sans compte développeur) ou
 # si l'app n'a pas été signée avec un vrai Developer ID (APPLE_CERT_AVAILABLE != true ci-dessus).
 if [ "${APPLE_CERT_AVAILABLE:-false}" = "true" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
   echo "→ Notarisation (xcrun notarytool)..."
-  xcrun notarytool submit "$DMG_PATH" \
+  NOTARY_JSON=$(xcrun notarytool submit "$DMG_PATH" \
     --apple-id "$APPLE_ID" \
     --password "$APPLE_APP_SPECIFIC_PASSWORD" \
     --team-id "$APPLE_TEAM_ID" \
-    --wait
+    --wait --output-format json)
+  echo "$NOTARY_JSON"
+  SUBMISSION_ID=$(echo "$NOTARY_JSON" | node -e "process.stdout.write(JSON.parse(require('fs').readFileSync(0,'utf8')).id)")
+  NOTARY_STATUS=$(echo "$NOTARY_JSON" | node -e "process.stdout.write(JSON.parse(require('fs').readFileSync(0,'utf8')).status)")
+  if [ "$NOTARY_STATUS" != "Accepted" ]; then
+    echo "ERREUR : notarisation refusée ($NOTARY_STATUS) — log détaillé :"
+    xcrun notarytool log "$SUBMISSION_ID" \
+      --apple-id "$APPLE_ID" \
+      --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+      --team-id "$APPLE_TEAM_ID"
+    exit 1
+  fi
   echo "→ Stapling du ticket de notarisation..."
   xcrun stapler staple "$DMG_PATH"
 else

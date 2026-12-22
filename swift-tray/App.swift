@@ -16,25 +16,37 @@ app.run()
 // Delegate principal
 // ─────────────────────────────────────────────────────────────────────────────
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate {
 
     private var statusItem: NSStatusItem!
     private var nodeProcess: Process?
     private var processStartTime: Date?
     private var importWindow: NSWindow?
     private var importWebView: WKWebView?
+    private var updateMenuItem: NSMenuItem?
+    private var updatePollTimer: Timer?
+    // Évite que le watchdog anti-crash (terminationHandler ci-dessous) ne relance `node` pendant
+    // un arrêt volontaire de l'appli — même bug que celui corrigé côté Windows
+    // (csharp-tray/Program.cs, flag _quitting) : sans ça, un `node` fraîchement relancé peut
+    // survivre à la fermeture de l'appli, orphelin, invisible, verrou sur le port 19847.
+    private var isQuitting = false
 
     // MARK: — Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Le serveur démarre avant le menu pour que la lecture de /settings (case
-        // "Analyse vocale") ait une petite longueur d'avance — reste best-effort,
-        // le spawn du process ne garantit pas que le serveur HTTP écoute déjà.
         startNodeServer()
         buildStatusItem()
         sendStartupNotification()
 
-        // Appairage autonome (Phase 2c) : radiostation-cdripper://pair?server=…&code=…
+        // "Mettre à jour…" démarre grisé (état par défaut sûr tant qu'on n'a pas de réponse) —
+        // rafraîchi tout de suite puis toutes les 5 min (lecture du cache de main.js, pas un
+        // nouvel appel GitHub à chaque fois, cf. /update-check sans force).
+        refreshUpdateAvailability()
+        updatePollTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            self?.refreshUpdateAvailability()
+        }
+
+        // Appairage autonome (Phase 2c) : radiostation-importstudio://pair?server=…&code=…
         // reçu comme Apple Event standard (kAEGetURL) — mécanisme historique AppKit pour les
         // schémas d'URL personnalisés, fonctionne que l'app soit déjà lancée ou non.
         NSAppleEventManager.shared().setEventHandler(
@@ -46,7 +58,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isQuitting = true
+        updatePollTimer?.invalidate()
         nodeProcess?.terminate()
+        nodeProcess?.waitUntilExit() // laisse le temps au process de libérer le port 19847
     }
 
     // MARK: — Barre de menu système
@@ -56,16 +71,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let btn = statusItem.button else { return }
 
         if #available(macOS 11.0, *) {
-            btn.image = NSImage(systemSymbolName: "opticaldisc", accessibilityDescription: "CD Ripper")
+            btn.image = NSImage(systemSymbolName: "opticaldisc", accessibilityDescription: "RadioStation Import Studio")
             btn.image?.isTemplate = true
         } else {
             btn.title = "CD"
         }
-        btn.toolTip = "RadioStation CD Ripper"
+        btn.toolTip = "RadioStation Import Studio"
 
         let menu = NSMenu()
+        // Sans ça, AppKit réactive automatiquement tout item ayant une action valide trouvée
+        // sur la chaîne de répondeurs (autoenablesItems = true par défaut) — écrase le
+        // isEnabled = false manuel de updateItem ci-dessous dès qu'AppKit revalide le menu.
+        menu.autoenablesItems = false
 
-        let titleItem = NSMenuItem(title: "RadioStation CD Ripper", action: nil, keyEquivalent: "")
+        let titleItem = NSMenuItem(title: "RadioStation Import Studio", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 
@@ -73,9 +92,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         serverItem.isEnabled = false
         menu.addItem(serverItem)
 
+        let versionItem = NSMenuItem(title: "Version \(fetchAppVersion())", action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
+        menu.addItem(versionItem)
+
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(
-            title: "Importer un CD…",
+            title: "Nouvel import…",
             action: #selector(openImportWindow),
             keyEquivalent: ""
         ))
@@ -84,22 +107,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             action: #selector(openRadioStation),
             keyEquivalent: ""
         ))
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(
-            title: "Configurer l'adresse…",
-            action: #selector(configureURL),
+            title: "Vérifier la mise à jour",
+            action: #selector(checkForUpdate),
             keyEquivalent: ""
         ))
-        menu.addItem(.separator())
-
-        let vocalItem = NSMenuItem(
-            title: "Analyse vocale (zones jingle)",
-            action: #selector(toggleVocalAnalysis(_:)),
+        let updateItem = NSMenuItem(
+            title: "Mettre à jour…",
+            action: #selector(triggerUpdate),
             keyEquivalent: ""
         )
-        vocalItem.toolTip = "Détecter automatiquement les zones sans voix après chaque rip"
-        vocalItem.state = fetchVocalAnalysisEnabled() ? .on : .off
-        menu.addItem(vocalItem)
-
+        updateItem.isEnabled = false // grisé tant qu'on ne sait pas qu'une MAJ existe
+        menu.addItem(updateItem)
+        updateMenuItem = updateItem
         menu.addItem(.separator())
 
         let loginItem = NSMenuItem(
@@ -122,32 +143,162 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: — Actions
 
-    private func radioStationURL() -> String {
-        UserDefaults.standard.string(forKey: "radiostation_url") ?? "http://localhost:8080"
+    // `server_url` vient de l'appairage (stocké dans settings.json par ce même endpoint, cf.
+    // storeDeviceToken) — plus de saisie manuelle d'adresse côté tray.
+    private func fetchPairedServerURL(completion: @escaping (URL?) -> Void) {
+        var request = URLRequest(url: Self.settingsURL)
+        request.timeoutInterval = 1.5
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            var serverURL: URL?
+            if let data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let s = json["server_url"] as? String {
+                serverURL = URL(string: s)
+            }
+            completion(serverURL)
+        }.resume()
     }
 
     @objc private func openRadioStation() {
-        guard let url = URL(string: radioStationURL()) else { return }
-        NSWorkspace.shared.open(url)
+        fetchPairedServerURL { url in
+            DispatchQueue.main.async {
+                guard let url else {
+                    let alert = NSAlert()
+                    alert.messageText = "Application non appairée"
+                    alert.informativeText = "Connectez d'abord cette application à RadioStation depuis le site."
+                    alert.runModal()
+                    return
+                }
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
-    @objc private func configureURL() {
-        let alert = NSAlert()
-        alert.messageText = "Adresse de RadioStation"
-        alert.informativeText = "Adresse du serveur RadioStation (ex : http://192.168.1.10:8080)"
-        alert.addButton(withTitle: "Enregistrer")
-        alert.addButton(withTitle: "Annuler")
+    // MARK: — Vérification de mise à jour (GET /update-check, cf. main.js)
 
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.stringValue = radioStationURL()
-        field.placeholderString = "http://192.168.1.10:8080"
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
+    private static let statusURL = URL(string: "http://127.0.0.1:19847/status")!
+    private static let updateCheckURL = URL(string: "http://127.0.0.1:19847/update-check")!
 
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let val = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !val.isEmpty else { return }
-        UserDefaults.standard.set(val, forKey: "radiostation_url")
+    private struct UpdateCheckResult {
+        let currentVersion: String
+        let latestVersion: String?
+        let updateAvailable: Bool
+    }
+
+    /// Lecture synchrone de la version installée — best-effort, même pattern que les autres
+    /// lectures au tout premier affichage du menu (le serveur node vient de démarrer, course
+    /// possible), cf. ancien fetchVocalAnalysisEnabled (retiré, logique migrée vers local-ui).
+    private func fetchAppVersion() -> String {
+        for attempt in 0..<3 {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.2) }
+            let semaphore = DispatchSemaphore(value: 0)
+            var result: String?
+            var request = URLRequest(url: Self.statusURL)
+            request.timeoutInterval = 0.5
+            URLSession.shared.dataTask(with: request) { data, _, _ in
+                if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    result = json["version"] as? String
+                }
+                semaphore.signal()
+            }.resume()
+            _ = semaphore.wait(timeout: .now() + 0.6)
+            if let result { return result }
+        }
+        return "?"
+    }
+
+    private func fetchUpdateCheck(force: Bool, completion: @escaping (UpdateCheckResult?) -> Void) {
+        var comps = URLComponents(url: Self.updateCheckURL, resolvingAgainstBaseURL: false)!
+        if force { comps.queryItems = [URLQueryItem(name: "force", value: "true")] }
+        var request = URLRequest(url: comps.url!)
+        request.timeoutInterval = 8.0
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion(nil)
+                return
+            }
+            completion(UpdateCheckResult(
+                currentVersion: json["current_version"] as? String ?? "?",
+                latestVersion: json["latest_version"] as? String,
+                updateAvailable: json["update_available"] as? Bool ?? false
+            ))
+        }.resume()
+    }
+
+    /// Rafraîchit l'état grisé/actif de "Mettre à jour…" — appelé au démarrage puis toutes les
+    /// 5 min (cf. applicationDidFinishLaunching). Non forcé : lit le cache de main.js, ne
+    /// déclenche pas de nouvel appel GitHub à chaque poll.
+    private func refreshUpdateAvailability() {
+        fetchUpdateCheck(force: false) { [weak self] result in
+            DispatchQueue.main.async {
+                self?.updateMenuItem?.isEnabled = result?.updateAvailable ?? false
+            }
+        }
+    }
+
+    @objc private func checkForUpdate() {
+        fetchUpdateCheck(force: true) { [weak self] result in
+            DispatchQueue.main.async {
+                self?.updateMenuItem?.isEnabled = result?.updateAvailable ?? false
+                let alert = NSAlert()
+                if let result, result.updateAvailable, let latest = result.latestVersion {
+                    alert.messageText = "Mise à jour disponible"
+                    alert.informativeText = "Version \(latest) disponible (actuelle : \(result.currentVersion))."
+                } else if let result {
+                    alert.messageText = "À jour"
+                    alert.informativeText = "Vous utilisez déjà la dernière version (\(result.currentVersion))."
+                } else {
+                    alert.messageText = "Vérification impossible"
+                    alert.informativeText = "Impossible de contacter GitHub pour vérifier les mises à jour."
+                }
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func triggerUpdate() {
+        fetchUpdateCheck(force: true) { [weak self] result in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                self.updateMenuItem?.isEnabled = result?.updateAvailable ?? false
+                guard let result, result.updateAvailable else {
+                    let alert = NSAlert()
+                    alert.messageText = "À jour"
+                    alert.informativeText = "Vous utilisez déjà la dernière version."
+                    alert.runModal()
+                    return
+                }
+                self.openUpdatePage()
+            }
+        }
+    }
+
+    // Priorité à la page d'import CD du RadioStation appairé (marque reconnue par l'utilisateur,
+    // affiche déjà le même bandeau de MAJ automatiquement) — fallback GitHub Releases si
+    // l'application n'est pas encore appairée.
+    private func openUpdatePage() {
+        fetchPairedServerURL { serverURL in
+            DispatchQueue.main.async {
+                let target = serverURL?.appendingPathComponent("admin/import/cd")
+                    ?? URL(string: "https://github.com/jduffas/radiostation-import-studio/releases/latest")!
+                NSWorkspace.shared.open(target)
+
+                // Pas d'installeur programmable côté Mac (contrairement à Windows/NSIS) — glisser
+                // le nouveau .app dans Applications se fait entièrement via Finder, aucun script
+                // ne peut s'y accrocher pour fermer l'ancienne instance à la place de
+                // l'utilisateur. On automatise ce qu'on peut : proposer de fermer l'appli tout de
+                // suite, pour ne pas avoir à revenir chercher "Quitter" séparément avant d'installer.
+                let alert = NSAlert()
+                alert.messageText = "Fermer l'application ?"
+                alert.informativeText = "Le téléchargement s'ouvre dans le navigateur. Fermez l'application maintenant pour pouvoir installer la nouvelle version par-dessus."
+                alert.addButton(withTitle: "Fermer l'application")
+                alert.addButton(withTitle: "Plus tard")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    NSApplication.shared.terminate(nil)
+                }
+            }
+        }
     }
 
     // MARK: — Fenêtre d'import CD (webview intégrée, interface locale)
@@ -175,11 +326,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered, defer: false
         )
-        window.title = "RadioStation — Import CD"
+        window.title = "RadioStation — Import"
         window.contentView = webView
         window.center()
         window.isReleasedWhenClosed = false
         window.delegate = self
+        webView.uiDelegate = self
 
         webView.load(URLRequest(url: Self.localImportURL))
 
@@ -195,6 +347,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         importWebView = nil
     }
 
+    // Sans WKUIDelegate.runOpenPanelWith, WKWebView n'affiche AUCUN sélecteur de fichier
+    // natif pour <input type=file> — bug réel trouvé (14 juillet 2026, retour utilisateur :
+    // le clic sur "Parcourir…" n'ouvrait rien) ; même famille de bug que WebKit2GTK côté
+    // Linux (voir _on_run_file_chooser dans python-tray/main.py), racine différente (delegate
+    // jamais assigné ici, signal jamais connecté là-bas). ⚠️ Non compilé/testé ici (pas de
+    // toolchain Xcode), même réserve que le reste de ce fichier.
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping ([URL]?) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.begin { response in
+            if response == .OK {
+                completionHandler(panel.urls)
+            } else {
+                completionHandler(nil)
+            }
+        }
+    }
+
     @objc private func toggleLoginItem(_ sender: NSMenuItem) {
         let enable = sender.state == .off
         setLoginItem(enabled: enable)
@@ -205,51 +382,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private static let settingsURL = URL(string: "http://127.0.0.1:19847/settings")!
 
-    /// Lecture synchrone de `vocal_analysis_enabled` — best-effort, quelques tentatives
-    /// courtes car appelée juste après le lancement du process node (course possible).
-    private func fetchVocalAnalysisEnabled() -> Bool {
-        for attempt in 0..<3 {
-            if attempt > 0 { Thread.sleep(forTimeInterval: 0.2) }
-            let semaphore = DispatchSemaphore(value: 0)
-            var result: Bool?
-            var request = URLRequest(url: Self.settingsURL)
-            request.timeoutInterval = 0.5
-            URLSession.shared.dataTask(with: request) { data, _, _ in
-                if let data,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    result = (json["vocal_analysis_enabled"] as? Bool) ?? false
-                }
-                semaphore.signal()
-            }.resume()
-            _ = semaphore.wait(timeout: .now() + 0.6)
-            if let result { return result }
-        }
-        return false
-    }
-
-    @objc private func toggleVocalAnalysis(_ sender: NSMenuItem) {
-        let enable = sender.state == .off
-        sender.state = enable ? .on : .off // optimiste — Electron ne rebuild pas non plus le menu
-
-        var request = URLRequest(url: Self.settingsURL)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["vocal_analysis_enabled": enable])
-
-        URLSession.shared.dataTask(with: request) { _, response, error in
-            let ok = error == nil && (response as? HTTPURLResponse)?.statusCode == 200
-            if !ok {
-                DispatchQueue.main.async {
-                    sender.state = enable ? .off : .on // revert
-                    let alert = NSAlert()
-                    alert.messageText = "Erreur"
-                    alert.informativeText = "Impossible de sauvegarder les paramètres."
-                    alert.runModal()
-                }
-            }
-        }.resume()
-    }
-
     // MARK: — Notification de démarrage
 
     private func sendStartupNotification() {
@@ -257,7 +389,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         center.requestAuthorization(options: [.alert]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
-            content.title = "RadioStation CD Ripper"
+            content.title = "RadioStation Import Studio"
             content.body  = "Serveur démarré — vous pouvez importer des CD depuis RadioStation."
             let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
             center.add(request)
@@ -268,7 +400,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var launchAgentURL: URL {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("LaunchAgents/fr.radiostation.cd-ripper.plist")
+            .appendingPathComponent("LaunchAgents/fr.radiostation.import-studio.plist")
     }
 
     private func isLoginItemEnabled() -> Bool {
@@ -283,7 +415,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>fr.radiostation.cd-ripper</string>
+    <key>Label</key><string>fr.radiostation.import-studio</string>
     <key>ProgramArguments</key>
     <array><string>\(exe)</string></array>
     <key>RunAtLoad</key><true/>
@@ -311,7 +443,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let server = comps.queryItems?.first(where: { $0.name == "server" })?.value,
               let code = comps.queryItems?.first(where: { $0.name == "code" })?.value,
-              let exchangeURL = URL(string: "\(server)/api/importer/cd-ripper/pair/exchange") else { return }
+              let exchangeURL = URL(string: "\(server)/api/importer/import-studio/pair/exchange") else { return }
 
         var request = URLRequest(url: exchangeURL)
         request.httpMethod = "POST"
@@ -348,7 +480,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func notifyPairingResult(success: Bool) {
         let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
-        content.title = "RadioStation CD Ripper"
+        content.title = "RadioStation Import Studio"
         content.body = success
             ? "Application connectée à RadioStation."
             : "Échec de la connexion — réessayez depuis la page web."
@@ -369,9 +501,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // cwd = Resources/ pour que require('ffmpeg-static') trouve node_modules/
         process.currentDirectoryURL = Bundle.main.resourceURL
 
-        // Log dans ~/Library/Caches/fr.radiostation.cd-ripper/server.log
+        // Log dans ~/Library/Caches/fr.radiostation.import-studio/server.log
         let logDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("fr.radiostation.cd-ripper")
+            .appendingPathComponent("fr.radiostation.import-studio")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logURL = logDir.appendingPathComponent("server.log")
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
@@ -380,12 +512,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             process.standardError  = fh
         }
 
-        // Redémarrage auto uniquement si le process a tourné > 5s (pas un crash au démarrage)
+        // Redémarrage auto uniquement si le process a tourné > 5s (pas un crash au démarrage) —
+        // jamais si l'arrêt vient d'un Quit() volontaire (cf. isQuitting).
         process.terminationHandler = { [weak self] _ in
-            guard let self else { return }
+            guard let self, !self.isQuitting else { return }
             let ran = self.processStartTime.map { Date().timeIntervalSince($0) } ?? 0
             guard ran > 5 else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.startNodeServer() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                guard !self.isQuitting else { return }
+                self.startNodeServer()
+            }
         }
 
         do {

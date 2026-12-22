@@ -1,5 +1,5 @@
 # build-win-native.ps1 — Build Windows natif (C# NotifyIcon + Node.js bundlé)
-# Sortie : dist-native\RadioStation-CD-Ripper-Setup.exe (~150 Mo vs ~300 Mo Electron)
+# Sortie : dist-native\RadioStation-Import-Studio-Setup.exe (~150 Mo vs ~300 Mo Electron)
 # Usage  : .\scripts\build-win-native.ps1
 param()
 $ErrorActionPreference = "Stop"
@@ -19,7 +19,7 @@ New-Item -ItemType Directory -Path $DistDir -ErrorAction SilentlyContinue | Out-
 
 # ── 1. Compilation C# ─────────────────────────────────────────────────────────
 Write-Host "→ Compilation C# .NET 8..."
-$CsprojPath = Join-Path $RootDir "csharp-tray\RadioStationCDRipper.csproj"
+$CsprojPath = Join-Path $RootDir "csharp-tray\RadioStationImportStudio.csproj"
 dotnet publish $CsprojPath `
     -c Release `
     -r win-x64 `
@@ -41,11 +41,23 @@ Remove-Item $NodeZip, (Join-Path $env:TEMP $NodePkg) -Recurse -Force -ErrorActio
 # ── 3. main.js + dépendances prod ─────────────────────────────────────────────
 Write-Host "→ Installation dépendances Node production..."
 Copy-Item (Join-Path $RootDir "main.js") -Destination $WinDir
+Copy-Item (Join-Path $RootDir "vocal-precise.js") -Destination $WinDir
+Copy-Item (Join-Path $RootDir "package.json") -Destination $WinDir
 Copy-Item (Join-Path $RootDir "local-ui") -Destination $WinDir -Recurse
+Copy-Item (Join-Path $RootDir "models") -Destination $WinDir -Recurse
 Push-Location $RootDir
 npm ci --omit=dev --silent 2>&1 | Out-Null
 Pop-Location
 Copy-Item (Join-Path $RootDir "node_modules") -Destination $WinDir -Recurse
+
+# onnxruntime-node (analyse vocale précise) embarque les binaires de TOUTES les
+# plateformes (~260 Mo) : ne garder que win32/x64.
+$OrtBin = Join-Path $WinDir "node_modules\onnxruntime-node\bin\napi-v6"
+if (Test-Path $OrtBin) {
+    Get-ChildItem $OrtBin -Directory | Where-Object { $_.Name -ne "win32" } | Remove-Item -Recurse -Force
+    Get-ChildItem (Join-Path $OrtBin "win32") -Directory | Where-Object { $_.Name -ne "x64" } | Remove-Item -Recurse -Force
+    Write-Host "  onnxruntime élagué (win32/x64)"
+}
 
 # ── 3b. Extraction binaires ffmpeg/ffprobe + shims minimalistes ───────────────
 Write-Host "→ Extraction binaires ffmpeg/ffprobe (win32-x64)..."
@@ -77,6 +89,14 @@ Set-Content "$Mods\ffmpeg-static\package.json"  '{"name":"ffmpeg-static","versio
 Set-Content "$Mods\ffprobe-static\index.js" "const path = require('path'); module.exports = { path: path.join(__dirname, '..', '_bins', 'ffprobe.exe') };"
 Set-Content "$Mods\ffprobe-static\package.json" '{"name":"ffprobe-static","version":"3.1.0","main":"index.js"}'
 
+# ── 3c. Bootstrapper WebView2 (Evergreen, officiel Microsoft) ─────────────────
+# Le runtime WebView2 (moteur Chromium de la fenêtre d'import CD, csharp-tray/Program.cs)
+# n'est pas toujours présent (images Windows débloatées, VM). L'installeur NSIS le
+# détecte et l'installe silencieusement au besoin — cf. csharp-tray/installer.nsi.
+Write-Host "→ Téléchargement du bootstrapper WebView2 Runtime..."
+$WebView2Url = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+Invoke-WebRequest -Uri $WebView2Url -OutFile (Join-Path $WinDir "MicrosoftEdgeWebView2Setup.exe") -UseBasicParsing
+
 # ── 4. NSIS installer ─────────────────────────────────────────────────────────
 Write-Host "→ Création de l'installer NSIS..."
 $NsiScript  = Join-Path $RootDir "csharp-tray\installer.nsi"
@@ -93,7 +113,7 @@ Push-Location $WinDir
 Pop-Location
 Remove-Item $NsiCopy -ErrorAction SilentlyContinue
 
-$Output = Join-Path $DistDir "RadioStation-CD-Ripper-Setup.exe"
+$Output = Join-Path $DistDir "RadioStation-Import-Studio-Setup.exe"
 Write-Host ""
 Write-Host "✓ Build terminé : $Output"
 (Get-Item $Output).Length / 1MB | ForEach-Object { Write-Host ("Taille : {0:F1} Mo" -f $_) }

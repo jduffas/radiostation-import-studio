@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Win32;
 
-namespace RadioStationCDRipper;
+namespace RadioStationImportStudio;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Point d'entrée
@@ -21,16 +21,31 @@ namespace RadioStationCDRipper;
 static class Program
 {
     // Appairage autonome (Phase 2c) : Windows relance l'exe avec le lien
-    // radiostation-cdripper://... en argument (enregistré via installer.nsi) — pas d'event
+    // radiostation-importstudio://... en argument (enregistré via installer.nsi) — pas d'event
     // dédié comme macOS/open-url. Un Mutex nommé assure une seule instance ; la 2e invocation
     // transmet le lien à la 1ère via named pipe puis se termine immédiatement.
-    private const string MutexName = "Global\\RadioStationCDRipperSingleInstance";
-    internal const string PipeName = "RadioStationCDRipperPairingPipe";
+    private const string MutexName = "Global\\RadioStationImportStudioSingleInstance";
+    internal const string PipeName = "RadioStationImportStudioPairingPipe";
 
     [STAThread]
     static void Main(string[] args)
     {
-        var pairingUrl = Array.Find(args, a => a.StartsWith("radiostation-cdripper://", StringComparison.OrdinalIgnoreCase));
+        // Mode CLI headless — main.js spawn ce même exe pour la lecture bas niveau du CD
+        // (cf. CdReaderWin.cs), sur le même principe qu'un binaire externe type cdparanoia sur
+        // Linux. Pas de fenêtre, pas de Mutex single-instance : plusieurs invocations peuvent
+        // s'enchaîner (une par piste) indépendamment d'une éventuelle instance tray déjà ouverte.
+        if (args.Length >= 2 && args[0] == "--cd-toc")
+        {
+            Environment.Exit(CdReaderWin.RunToc(args[1]));
+            return;
+        }
+        if (args.Length >= 4 && args[0] == "--cd-rip")
+        {
+            Environment.Exit(CdReaderWin.RunRip(args[1], int.Parse(args[2]), args[3]));
+            return;
+        }
+
+        var pairingUrl = Array.Find(args, a => a.StartsWith("radiostation-importstudio://", StringComparison.OrdinalIgnoreCase));
 
         using var mutex = new Mutex(initiallyOwned: true, MutexName, out var isFirstInstance);
         if (!isFirstInstance)
@@ -67,15 +82,27 @@ class TrayApp : ApplicationContext
     private Process? _nodeProcess;
     private DateTime _processStartTime;
     private ImportWindow? _importWindow;
+    private ToolStripMenuItem? _updateMenuItem;
+    private ToolStripMenuItem? _versionMenuItem;
+    private System.Windows.Forms.Timer? _updatePollTimer;
+    // Lu depuis le thread qui lève process.Exited (pas le thread UI) — évite que le watchdog
+    // anti-crash ne relance node.exe pendant/après un Quit() volontaire (cf. StartNodeServer).
+    private volatile bool _quitting;
 
     private const int    Port          = 19847;
-    private const string AppName       = "RadioStation CD Ripper";
+    private const string AppName       = "RadioStation Import Studio";
     private const string RegRunKey     = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RegRunValue   = "RadioStationCDRipper";
+    private const string RegRunValue   = "RadioStationImportStudio";
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMilliseconds(600) };
+    // Timeout plus long dédié : /update-check peut relayer un appel réel à l'API GitHub côté
+    // main.js (jusqu'à 5s, cf. fetchLatestReleaseVersion) — le timeout court de Http ci-dessus
+    // (pensé pour /settings et /status, purement locaux) couperait la requête avant la réponse.
+    private static readonly HttpClient HttpUpdateCheck = new() { Timeout = TimeSpan.FromSeconds(10) };
     // Pas "const" : une chaîne interpolée avec un placeholder int n'est pas une constante de compilation en C#.
     private static readonly string SettingsUrl = $"http://127.0.0.1:{Port}/settings";
+    private static readonly string StatusUrl = $"http://127.0.0.1:{Port}/status";
+    private static readonly string UpdateCheckUrl = $"http://127.0.0.1:{Port}/update-check";
 
     public TrayApp(string? startupPairingUrl)
     {
@@ -85,13 +112,27 @@ class TrayApp : ApplicationContext
             Visible = true,
             Text    = AppName,
         };
-        _tray.DoubleClick += (_, _) => OpenBrowser();
+        _tray.DoubleClick += (_, _) => _ = OpenBrowserAsync();
 
-        // Le serveur démarre avant le menu pour que la lecture de /settings (case
-        // "Analyse vocale") ait une petite longueur d'avance — reste best-effort.
         StartNodeServer();
         _tray.ContextMenuStrip = BuildMenu();
         ShowStartupNotification();
+
+        // Le serveur node vient d'être lancé (StartNodeServer ci-dessus est fire-and-forget) —
+        // au premier affichage du menu il n'a souvent pas fini de démarrer (cold start, node_modules
+        // volumineux). On affiche le menu tout de suite et on complète le libellé version dès que
+        // /status répond, plutôt que de bloquer la construction du menu (ex-FetchAppVersion
+        // synchrone, qui affichait "Version ?" en cas de course perdue).
+        _ = RefreshVersionAsync();
+
+        // "Mettre à jour…" démarre grisé (Enabled = false ci-dessus) — rafraîchi tout de suite
+        // puis toutes les 5 min (lecture du cache de main.js, pas un nouvel appel GitHub à
+        // chaque fois, cf. /update-check sans force). Timer WinForms : callback déjà sur le
+        // thread UI, pas besoin de marshaler pour toucher _updateMenuItem.Enabled.
+        _ = RefreshUpdateAvailabilityAsync();
+        _updatePollTimer = new System.Windows.Forms.Timer { Interval = 300_000 };
+        _updatePollTimer.Tick += (_, _) => _ = RefreshUpdateAvailabilityAsync();
+        _updatePollTimer.Start();
 
         StartPairingPipeServer();
         if (startupPairingUrl != null) _ = HandlePairingUrlAsync(startupPairingUrl);
@@ -105,30 +146,29 @@ class TrayApp : ApplicationContext
 
         menu.Items.Add(new ToolStripMenuItem(AppName)                     { Enabled = false });
         menu.Items.Add(new ToolStripMenuItem($"Serveur actif — port {Port}") { Enabled = false });
+        var versionItem = new ToolStripMenuItem("Version…") { Enabled = false };
+        menu.Items.Add(versionItem);
+        _versionMenuItem = versionItem;
         menu.Items.Add(new ToolStripSeparator());
 
-        var importItem = new ToolStripMenuItem("Importer un CD…");
+        var importItem = new ToolStripMenuItem("Nouvel import…");
         importItem.Click += (_, _) => OpenImportWindow();
         menu.Items.Add(importItem);
 
         var openItem = new ToolStripMenuItem("Ouvrir RadioStation dans le navigateur");
-        openItem.Click += (_, _) => OpenBrowser();
+        openItem.Click += (_, _) => _ = OpenBrowserAsync();
         menu.Items.Add(openItem);
 
         menu.Items.Add(new ToolStripSeparator());
 
-        var vocalItem = new ToolStripMenuItem("Analyse vocale (zones jingle)")
-        {
-            Checked = FetchVocalAnalysisEnabled(),
-            ToolTipText = "Détecter automatiquement les zones sans voix après chaque rip",
-        };
-        vocalItem.Click += (_, _) =>
-        {
-            var enable = !vocalItem.Checked;
-            vocalItem.Checked = enable; // optimiste, comme Electron
-            SetVocalAnalysisEnabled(enable, vocalItem);
-        };
-        menu.Items.Add(vocalItem);
+        var checkUpdateItem = new ToolStripMenuItem("Vérifier la mise à jour");
+        checkUpdateItem.Click += (_, _) => _ = CheckForUpdateAsync();
+        menu.Items.Add(checkUpdateItem);
+
+        var triggerUpdateItem = new ToolStripMenuItem("Mettre à jour…") { Enabled = false };
+        triggerUpdateItem.Click += (_, _) => _ = TriggerUpdateAsync();
+        menu.Items.Add(triggerUpdateItem);
+        _updateMenuItem = triggerUpdateItem;
 
         menu.Items.Add(new ToolStripSeparator());
 
@@ -177,10 +217,10 @@ class TrayApp : ApplicationContext
             return;
         }
 
-        // Log dans %LOCALAPPDATA%\fr.radiostation.cd-ripper\server.log
+        // Log dans %LOCALAPPDATA%\fr.radiostation.import-studio\server.log
         var logDir  = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "fr.radiostation.cd-ripper");
+            "fr.radiostation.import-studio");
         Directory.CreateDirectory(logDir);
         var logPath = Path.Combine(logDir, "server.log");
 
@@ -201,19 +241,26 @@ class TrayApp : ApplicationContext
         process.OutputDataReceived += (_, e) => { if (e.Data != null) AppendLog(logPath, e.Data); };
         process.ErrorDataReceived  += (_, e) => { if (e.Data != null) AppendLog(logPath, e.Data); };
 
-        // Redémarrage auto si crash après > 5s
+        // Redémarrage auto si crash après > 5s — jamais si l'arrêt vient d'un Quit() volontaire
+        // (sinon un node.exe fraîchement respawné survit à la fermeture de l'appli : orphelin,
+        // invisible sans icône tray, verrouille node.exe indéfiniment — bug réel observé : la
+        // réinstallation échouait à écrire node.exe même après avoir quitté l'application).
         process.Exited += (_, _) =>
         {
+            if (_quitting) return;
             var ran = DateTime.Now - _processStartTime;
             if (ran.TotalSeconds > 5)
             {
                 System.Threading.Thread.Sleep(2000);
-                StartNodeServer();
+                if (!_quitting) StartNodeServer();
             }
         };
 
         _processStartTime = DateTime.Now;
         process.Start();
+        // Filet de sécurité anti-orphelin (cf. JobObject.cs) — couvre les cas où ce process
+        // meurt sans exécuter Quit()/Dispose() (ex. taskkill externe d'installer.nsi).
+        try { JobObject.Attach(process.Handle); } catch { /* best-effort */ }
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         _nodeProcess = process;
@@ -279,50 +326,133 @@ class TrayApp : ApplicationContext
 
     // ── Réglages du serveur local (/settings) ─────────────────────────────────
 
-    /// Lecture synchrone (bloque le thread UI au démarrage, court) de
-    /// `vocal_analysis_enabled` — best-effort, quelques tentatives courtes car
-    /// appelée juste après le lancement du process node (course possible).
-    private static bool FetchVocalAnalysisEnabled()
+    /// `server_url` vient de l'appairage (stocké dans settings.json par ce même endpoint,
+    /// cf. HandlePairingUrlAsync) — plus de saisie manuelle d'adresse côté tray.
+    private static async Task<string?> FetchPairedServerUrlAsync()
     {
-        for (var attempt = 0; attempt < 3; attempt++)
+        try
         {
-            if (attempt > 0) System.Threading.Thread.Sleep(200);
-            try
-            {
-                var json = Http.GetStringAsync(SettingsUrl).GetAwaiter().GetResult();
-                using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.TryGetProperty("vocal_analysis_enabled", out var v))
-                    return v.ValueKind == JsonValueKind.True;
-                return false;
-            }
-            catch { /* serveur pas encore prêt — on retente */ }
+            var json = await Http.GetStringAsync(SettingsUrl);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("server_url", out var v) && v.ValueKind == JsonValueKind.String)
+                return v.GetString();
         }
-        return false;
+        catch { /* serveur local injoignable — traité comme non appairé */ }
+        return null;
     }
 
-    private static void SetVocalAnalysisEnabled(bool enabled, ToolStripMenuItem sender)
+    private static async Task OpenBrowserAsync()
     {
-        _ = Task.Run(async () =>
+        var serverUrl = await FetchPairedServerUrlAsync();
+        if (string.IsNullOrEmpty(serverUrl))
+        {
+            MessageBox.Show("L'application n'est pas encore appairée à RadioStation.", AppName,
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        Process.Start(new ProcessStartInfo(serverUrl) { UseShellExecute = true });
+    }
+
+    // ── Vérification de mise à jour (GET /update-check, cf. main.js) ───────────
+
+    /// Complète le libellé "Version…" du menu dès que /status répond. Jusqu'à ~15s de retries
+    /// (le serveur node peut mettre du temps à démarrer au premier lancement — cold start,
+    /// dossier node_modules volumineux). Pas de blocage du thread UI (contrairement à l'ancienne
+    /// FetchAppVersion synchrone, qui abandonnait après ~400ms et laissait "Version ?" affiché).
+    private async Task RefreshVersionAsync()
+    {
+        for (var attempt = 0; attempt < 30; attempt++)
         {
             try
             {
-                var body = JsonSerializer.Serialize(new { vocal_analysis_enabled = enabled });
-                using var content = new StringContent(body, Encoding.UTF8, "application/json");
-                var resp = await Http.PostAsync(SettingsUrl, content);
-                if (resp.IsSuccessStatusCode) return;
+                var json = await Http.GetStringAsync(StatusUrl);
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String)
+                {
+                    if (_versionMenuItem != null) _versionMenuItem.Text = $"Version {v.GetString()}";
+                    return;
+                }
             }
-            catch { /* fallthrough vers le revert */ }
+            catch { /* serveur pas encore prêt — on retente */ }
+            await Task.Delay(500);
+        }
+        if (_versionMenuItem != null) _versionMenuItem.Text = "Version inconnue";
+    }
 
-            // sender n'a pas de handle propre (ToolStripItem) — on marshalle via le
-            // ContextMenuStrip propriétaire, qui lui dérive bien de Control. Cast explicite
-            // vers MethodInvoker requis : une lambda ne se convertit pas implicitement en Delegate.
-            sender.Owner?.Invoke((MethodInvoker)(() =>
-            {
-                sender.Checked = !enabled; // revert
-                MessageBox.Show("Impossible de sauvegarder les paramètres.", AppName,
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }));
-        });
+    private record UpdateCheckResult(string CurrentVersion, string? LatestVersion, bool UpdateAvailable);
+
+    private static async Task<UpdateCheckResult?> FetchUpdateCheckAsync(bool force)
+    {
+        try
+        {
+            var url = force ? $"{UpdateCheckUrl}?force=true" : UpdateCheckUrl;
+            var json = await HttpUpdateCheck.GetStringAsync(url);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var current = root.TryGetProperty("current_version", out var c) ? c.GetString() ?? "?" : "?";
+            string? latest = root.TryGetProperty("latest_version", out var l) && l.ValueKind == JsonValueKind.String
+                ? l.GetString() : null;
+            var available = root.TryGetProperty("update_available", out var a) && a.ValueKind == JsonValueKind.True;
+            return new UpdateCheckResult(current, latest, available);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// Rafraîchit l'état grisé/actif de "Mettre à jour…" — appelé au démarrage puis toutes les
+    /// 5 min. Non forcé : lit le cache de main.js, ne déclenche pas de nouvel appel GitHub à
+    /// chaque poll.
+    private async Task RefreshUpdateAvailabilityAsync()
+    {
+        var result = await FetchUpdateCheckAsync(force: false);
+        if (_updateMenuItem != null) _updateMenuItem.Enabled = result?.UpdateAvailable ?? false;
+    }
+
+    private async Task CheckForUpdateAsync()
+    {
+        var result = await FetchUpdateCheckAsync(force: true);
+        if (_updateMenuItem != null) _updateMenuItem.Enabled = result?.UpdateAvailable ?? false;
+
+        string title, message;
+        if (result != null && result.UpdateAvailable && result.LatestVersion != null)
+        {
+            title = "Mise à jour disponible";
+            message = $"Version {result.LatestVersion} disponible (actuelle : {result.CurrentVersion}).";
+        }
+        else if (result != null)
+        {
+            title = "À jour";
+            message = $"Vous utilisez déjà la dernière version ({result.CurrentVersion}).";
+        }
+        else
+        {
+            title = "Vérification impossible";
+            message = "Impossible de contacter GitHub pour vérifier les mises à jour.";
+        }
+        MessageBox.Show(message, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private async Task TriggerUpdateAsync()
+    {
+        var result = await FetchUpdateCheckAsync(force: true);
+        if (_updateMenuItem != null) _updateMenuItem.Enabled = result?.UpdateAvailable ?? false;
+        if (result == null || !result.UpdateAvailable)
+        {
+            MessageBox.Show("Vous utilisez déjà la dernière version.", "À jour",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        // Priorité à la page d'import CD du RadioStation appairé (marque reconnue par
+        // l'utilisateur, affiche déjà le même bandeau de MAJ automatiquement) — fallback GitHub
+        // Releases si l'application n'est pas encore appairée.
+        var serverUrl = await FetchPairedServerUrlAsync();
+        var target = !string.IsNullOrEmpty(serverUrl)
+            ? $"{serverUrl.TrimEnd('/')}/admin/import/cd"
+            : "https://github.com/jduffas/radiostation-import-studio/releases/latest";
+        Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
     }
 
     // ── Appairage autonome (Phase 2c) ─────────────────────────────────────────
@@ -361,7 +491,7 @@ class TrayApp : ApplicationContext
         {
             var body = JsonSerializer.Serialize(new { code, platform = "win32", label = Environment.MachineName });
             using var content = new StringContent(body, Encoding.UTF8, "application/json");
-            using var resp = await Http.PostAsync($"{server}/api/importer/cd-ripper/pair/exchange", content);
+            using var resp = await Http.PostAsync($"{server}/api/importer/import-studio/pair/exchange", content);
             if (!resp.IsSuccessStatusCode) throw new Exception($"HTTP {(int)resp.StatusCode}");
             var json = await resp.Content.ReadAsStringAsync();
             using var doc = JsonDocument.Parse(json);
@@ -434,15 +564,16 @@ class TrayApp : ApplicationContext
 
     // ── Actions ───────────────────────────────────────────────────────────────
 
-    private static void OpenBrowser()
-    {
-        var url = Environment.GetEnvironmentVariable("RADIOSTATION_URL") ?? "http://localhost:8080";
-        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-    }
-
     private void Quit()
     {
-        try { _nodeProcess?.Kill(); } catch { /* ignore */ }
+        _quitting = true;
+        _updatePollTimer?.Stop();
+        try
+        {
+            _nodeProcess?.Kill();
+            _nodeProcess?.WaitForExit(3000); // laisse le temps au fichier node.exe de se libérer
+        }
+        catch { /* ignore */ }
         try { _importWindow?.Close(); } catch { /* ignore */ }
         _tray.Visible = false;
         Application.Exit();
@@ -452,6 +583,8 @@ class TrayApp : ApplicationContext
     {
         if (disposing)
         {
+            _quitting = true;
+            _updatePollTimer?.Dispose();
             try { _nodeProcess?.Kill(); } catch { /* ignore */ }
             try { _importWindow?.Dispose(); } catch { /* ignore */ }
             _tray.Dispose();
@@ -468,7 +601,7 @@ class ImportWindow : Form
 {
     public ImportWindow(string url)
     {
-        Text = "RadioStation — Import CD";
+        Text = "RadioStation — Import";
         Width = 1100;
         Height = 800;
         StartPosition = FormStartPosition.CenterScreen;
@@ -487,7 +620,7 @@ class ImportWindow : Form
             {
                 MessageBox.Show(
                     "Impossible d'initialiser WebView2 (runtime absent ?) :\n" + e.Message,
-                    "RadioStation CD Ripper", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    "RadioStation Import Studio", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         };
     }

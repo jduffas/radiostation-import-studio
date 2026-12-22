@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # build-linux-native.sh — Build Linux natif (Python pystray + Node.js bundlé + AppImage)
-# Sortie : dist-native/RadioStation-CD-Ripper.AppImage (~200 Mo vs ~350 Mo Electron)
+# Sortie : dist-native/RadioStation-Import-Studio.AppImage (~200 Mo vs ~350 Mo Electron)
 # Usage  : ./scripts/build-linux-native.sh [x64|arm64]
 set -euo pipefail
 
@@ -46,13 +46,22 @@ sudo apt-get install -y -qq \
 # recouvrable en lisant le binaire (vérifié : `strings` n'y trouve aucune ligne de code
 # source, seulement les littéraux de chaînes attendus dans n'importe quel binaire).
 echo "→ Installation dépendances Python (Nuitka)..."
-pip install --quiet -r "$ROOT_DIR/python-tray/requirements.txt" nuitka ordered-set zstandard
+# PEP 668 : Debian/Raspberry Pi OS Bookworm+ refuse un `pip install` système
+# ("externally-managed-environment") — CI GitHub (ubuntu-latest) n'a pas cette restriction,
+# d'où le fait que ça n'était jamais apparu avant un build local sur ce type de machine.
+# Venv dédié au build, avec --system-site-packages pour garder l'accès à `gi` (PyGObject,
+# bindings GTK — paquet apt `python3-gi`, jamais installable proprement via pip).
+PY_VENV="$DIST_DIR/build-venv"
+rm -rf "$PY_VENV"
+python3 -m venv --system-site-packages "$PY_VENV"
+PY_VENV_PY="$PY_VENV/bin/python3"
+"$PY_VENV_PY" -m pip install --quiet -r "$ROOT_DIR/python-tray/requirements.txt" nuitka ordered-set zstandard
 sudo apt-get install -y -qq patchelf gcc
 
 echo "→ Compilation Nuitka (--standalone, peut prendre plusieurs minutes)..."
 NUITKA_OUT="$DIST_DIR/nuitka"
 rm -rf "$NUITKA_OUT"
-python3 -m nuitka \
+"$PY_VENV_PY" -m nuitka \
     --standalone \
     --follow-imports \
     --include-package=gi \
@@ -62,7 +71,7 @@ python3 -m nuitka \
     --nofollow-import-to=PyQt5 \
     --lto=no \
     --output-dir="$NUITKA_OUT" \
-    --output-filename=radiostation-cd-ripper \
+    --output-filename=radiostation-import-studio \
     "$ROOT_DIR/python-tray/main.py"
 PY_TRAY_DIST="$NUITKA_OUT/main.dist"
 
@@ -89,8 +98,20 @@ cp -r "$PY_TRAY_DIST/." "$APPDIR/app/"
 cp "$NODE_BIN"               "$APPDIR/bundle/node"
 chmod +x "$APPDIR/bundle/node"
 cp "$ROOT_DIR/main.js"       "$APPDIR/bundle/"
+cp "$ROOT_DIR/vocal-precise.js" "$APPDIR/bundle/"
+cp "$ROOT_DIR/package.json"  "$APPDIR/bundle/"
 cp -r "$ROOT_DIR/local-ui"   "$APPDIR/bundle/"
+cp -r "$ROOT_DIR/models"     "$APPDIR/bundle/"
 cp -r "$ROOT_DIR/node_modules" "$APPDIR/bundle/"
+
+# onnxruntime-node (analyse vocale précise) embarque les binaires de TOUTES les
+# plateformes (~260 Mo) : ne garder que linux/$NODE_ARCH.
+ORT_BIN="$APPDIR/bundle/node_modules/onnxruntime-node/bin/napi-v6"
+if [ -d "$ORT_BIN" ]; then
+  find "$ORT_BIN" -mindepth 1 -maxdepth 1 -type d ! -name linux -exec rm -rf {} +
+  find "$ORT_BIN/linux" -mindepth 1 -maxdepth 1 -type d ! -name "$NODE_ARCH" -exec rm -rf {} +
+  echo "  onnxruntime élagué : $(du -sh "$ORT_BIN" | cut -f1) (linux/$NODE_ARCH)"
+fi
 
 # ── 4b. Extraction binaires ffmpeg/ffprobe + shims minimalistes ───────────────
 echo "→ Extraction binaires ffmpeg/ffprobe (linux-${NODE_ARCH})..."
@@ -137,29 +158,29 @@ printf '{"name":"ffprobe-static","version":"3.1.0","main":"index.js"}\n' \
 
 echo "  node_modules après  : $(du -sh "$MODS" | cut -f1)"
 
-# Icône PNG 256×256
-python3 - << PYICON
+# Icône PNG 256×256 (Pillow n'est installé que dans le venv de build, cf. plus haut)
+"$PY_VENV_PY" - << PYICON
 from PIL import Image, ImageDraw
 img  = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
 draw = ImageDraw.Draw(img)
 draw.ellipse((8, 8, 248, 248),   fill=(15, 76, 117))
 draw.ellipse((88, 88, 168, 168), fill=(255, 255, 255))
 draw.ellipse((112, 112, 144, 144), fill=(15, 76, 117))
-img.save("$APPDIR/radiostation-cd-ripper.png")
+img.save("$APPDIR/radiostation-import-studio.png")
 PYICON
 
-# .desktop — %u transmet le lien radiostation-cdripper://... en argv (appairage, Phase 2c).
+# .desktop — %u transmet le lien radiostation-importstudio://... en argv (appairage, Phase 2c).
 # L'intégration MIME d'une AppImage dépend de l'installation (appimaged, associations
 # manuelles) — pas garantie out-of-the-box sur toutes les distros, best-effort comme le reste
 # de la distribution AppImage.
-cat > "$APPDIR/radiostation-cd-ripper.desktop" << 'DESKTOP'
+cat > "$APPDIR/radiostation-import-studio.desktop" << 'DESKTOP'
 [Desktop Entry]
 Type=Application
-Name=RadioStation CD Ripper
-Exec=radiostation-cd-ripper %u
-Icon=radiostation-cd-ripper
+Name=RadioStation Import Studio
+Exec=radiostation-import-studio %u
+Icon=radiostation-import-studio
 Categories=AudioVideo;Audio;
-MimeType=x-scheme-handler/radiostation-cdripper;
+MimeType=x-scheme-handler/radiostation-importstudio;
 DESKTOP
 
 # AppRun — point d'entrée de l'AppImage
@@ -172,7 +193,7 @@ HERE="${SELF%/*}"
 # Indiquer à l'app Python où se trouvent node, main.js et node_modules
 export RADIOSTATION_BUNDLE_DIR="$HERE/bundle"
 
-exec "$HERE/app/radiostation-cd-ripper" "$@"
+exec "$HERE/app/radiostation-import-studio" "$@"
 APPRUN
 chmod +x "$APPDIR/AppRun"
 
@@ -190,12 +211,12 @@ if [ ! -f "$APPIMAGETOOL" ]; then
     chmod +x "$APPIMAGETOOL"
 fi
 
-ARCH="$APPIMAGE_ARCH" "$APPIMAGETOOL" --no-appstream "$APPDIR" "$DIST_DIR/RadioStation-CD-Ripper.AppImage"
+ARCH="$APPIMAGE_ARCH" "$APPIMAGETOOL" --no-appstream "$APPDIR" "$DIST_DIR/RadioStation-Import-Studio.AppImage"
 
 # Nettoyage
-rm -rf "$NUITKA_OUT" "$APPDIR"
+rm -rf "$NUITKA_OUT" "$APPDIR" "$PY_VENV"
 rm -f /tmp/node.tar.gz "/tmp/$NODE_PKG" 2>/dev/null || true
 
 echo ""
-echo "✓ Build terminé : $DIST_DIR/RadioStation-CD-Ripper.AppImage"
-du -sh "$DIST_DIR/RadioStation-CD-Ripper.AppImage"
+echo "✓ Build terminé : $DIST_DIR/RadioStation-Import-Studio.AppImage"
+du -sh "$DIST_DIR/RadioStation-Import-Studio.AppImage"

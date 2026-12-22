@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RadioStation CD Ripper — tray Linux (pystray + Pillow)"""
+"""RadioStation Import Studio — tray Linux (pystray + Pillow)"""
 
 import json
 import os
@@ -33,10 +33,12 @@ from gi.repository import Gtk, WebKit2  # noqa: E402
 # racine du bundle AppImage où se trouvent node, main.js et node_modules.
 # ─────────────────────────────────────────────────────────────────────────────
 
-APP_NAME     = "RadioStation CD Ripper"
+APP_NAME     = "RadioStation Import Studio"
 PORT         = 19847
-BUNDLE_ID    = "fr.radiostation.cd-ripper"
+BUNDLE_ID    = "fr.radiostation.import-studio"
 SETTINGS_URL = f"http://127.0.0.1:{PORT}/settings"
+STATUS_URL   = f"http://127.0.0.1:{PORT}/status"
+UPDATE_CHECK_URL = f"http://127.0.0.1:{PORT}/update-check"
 
 _frozen = getattr(sys, "frozen", False)
 _here   = Path(sys.executable if _frozen else __file__).resolve().parent
@@ -92,7 +94,7 @@ def _start_node_server():
 
     env = os.environ.copy()
 
-    # Log dans ~/.cache/fr.radiostation.cd-ripper/server.log
+    # Log dans ~/.cache/fr.radiostation.import-studio/server.log
     log_dir = Path.home() / ".cache" / BUNDLE_ID
     log_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(log_dir / "server.log", "a")
@@ -145,22 +147,6 @@ def _set_login_item(enabled: bool):
         path.unlink(missing_ok=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Réglages du serveur local (/settings) — pas de course au démarrage à gérer
-# ici : contrairement aux trays Swift/C#, pystray réévalue `checked` à chaque
-# ouverture du menu (pas une seule fois à la construction), donc un serveur pas
-# encore prêt au tout premier affichage se corrige de lui-même à l'ouverture
-# suivante, sans logique de retry.
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _fetch_vocal_analysis_enabled() -> bool:
-    try:
-        with urllib.request.urlopen(SETTINGS_URL, timeout=1) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return bool(data.get("vocal_analysis_enabled"))
-    except (urllib.error.URLError, OSError, ValueError):
-        return False
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Fenêtre d'import CD — webview WebKit2GTK intégrée sur l'interface locale (servie par ce
 # process lui-même, cf. local-ui/) — aucune dépendance réseau au site RadioStation pour
 # l'interface elle-même : détection CD, rip, coupe et cue points tournent entièrement en
@@ -173,17 +159,52 @@ _import_window = None  # référence module-level : évite le garbage-collect de
 _LOCAL_IMPORT_URL = f"http://127.0.0.1:{PORT}/"
 
 
+def _on_run_file_chooser(_webview, request, parent_window):
+    """WebKit2GTK ne montre AUCUN sélecteur de fichier natif pour <input type=file> sans ce
+    handler — bug réel trouvé (14 juillet 2026, retour utilisateur : le clic sur "Parcourir…"
+    n'ouvrait rien) : le signal `run-file-chooser` n'était jamais connecté, contrairement à
+    WKWebView (macOS)/WebView2 (Windows) qui ont chacun leur propre lacune ou prise en charge
+    native — voir commentaire équivalent chez _open_import_window. Corrigé et validé
+    réellement sur ce Pi (clic "Parcourir…" -> vrai GtkFileChooserNative affiché, sélection
+    d'un fichier réel -> transmise à la page web)."""
+    dialog = Gtk.FileChooserNative.new(
+        "Sélectionner un ou plusieurs fichiers audio",
+        parent_window,
+        Gtk.FileChooserAction.OPEN,
+        "Ouvrir",
+        "Annuler",
+    )
+    dialog.set_select_multiple(request.get_select_multiple())
+    try:
+        mime_filter = request.get_mime_types_filter()
+        if mime_filter:
+            dialog.add_filter(mime_filter)
+    except Exception:
+        pass
+    response = dialog.run()
+    if response == Gtk.ResponseType.ACCEPT:
+        # webkit_file_chooser_request_select_files attend des CHEMINS locaux, pas des URIs
+        # file:// (piège réel rencontré en écrivant ce handler — get_uris() aurait semblé
+        # fonctionner en apparence mais WebKit2 n'aurait jamais reconnu les fichiers).
+        request.select_files(dialog.get_filenames())
+    else:
+        request.cancel()
+    dialog.destroy()
+    return True
+
+
 def _open_import_window(icon, item):
     global _import_window
     if _import_window is not None:
         _import_window.present()
         return
 
-    window = Gtk.Window(title="RadioStation — Import CD")
+    window = Gtk.Window(title="RadioStation — Import")
     window.set_default_size(1100, 800)
 
     webview = WebKit2.WebView()
     webview.load_uri(_LOCAL_IMPORT_URL)
+    webview.connect("run-file-chooser", lambda wv, req: _on_run_file_chooser(wv, req, window))
     window.add(webview)
 
     def _on_destroy(_widget):
@@ -196,7 +217,7 @@ def _open_import_window(icon, item):
     _import_window = window
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Appairage autonome (Phase 2c) — radiostation-cdripper://pair?server=…&code=…
+# Appairage autonome (Phase 2c) — radiostation-importstudio://pair?server=…&code=…
 #
 # Linux n'a pas d'équivalent OS natif à second-instance (Windows)/open-url (macOS) : le
 # gestionnaire de MimeType x-scheme-handler relance un nouveau process avec le lien en argv à
@@ -209,7 +230,7 @@ _PAIRING_SOCKET_PATH = Path.home() / ".cache" / BUNDLE_ID / "pairing.sock"
 
 def _extract_pairing_url(argv) -> "str | None":
     for arg in argv:
-        if arg.startswith("radiostation-cdripper://"):
+        if arg.startswith("radiostation-importstudio://"):
             return arg
     return None
 
@@ -237,7 +258,7 @@ def _handle_pairing_url(url: str, icon=None):
     try:
         body = json.dumps({"code": code, "platform": "linux", "label": socket.gethostname()}).encode("utf-8")
         req = urllib.request.Request(
-            f"{server}/api/importer/cd-ripper/pair/exchange", data=body, method="POST",
+            f"{server}/api/importer/import-studio/pair/exchange", data=body, method="POST",
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -317,9 +338,25 @@ def _relay_pairing_url_to_running_instance(url: str):
 # Menu et tray
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _fetch_paired_server_url():
+    # `server_url` vient de l'appairage (stocké dans settings.json par ce même endpoint) —
+    # plus de saisie manuelle d'adresse côté tray.
+    try:
+        with urllib.request.urlopen(SETTINGS_URL, timeout=1) as resp:
+            return json.loads(resp.read().decode("utf-8")).get("server_url")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
 def _open_browser(icon, item):
-    url = os.environ.get("RADIOSTATION_URL", "http://localhost:8080")
-    subprocess.Popen(["xdg-open", url])
+    server_url = _fetch_paired_server_url()
+    if not server_url:
+        try:
+            icon.notify("Application non appairée — connectez-la d'abord depuis le site.", APP_NAME)
+        except Exception:
+            pass
+        return
+    subprocess.Popen(["xdg-open", server_url])
 
 
 def _toggle_login(icon, item):
@@ -327,20 +364,93 @@ def _toggle_login(icon, item):
     icon.menu = _build_menu()
 
 
-def _toggle_vocal_analysis(icon, item):
-    enable = not _fetch_vocal_analysis_enabled()
-    body = json.dumps({"vocal_analysis_enabled": enable}).encode("utf-8")
-    req = urllib.request.Request(
-        SETTINGS_URL, data=body, method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=1)
-    except (urllib.error.URLError, OSError):
+# ─────────────────────────────────────────────────────────────────────────────
+# Vérification de mise à jour (GET /update-check, cf. main.js)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _fetch_app_version() -> str:
+    """Lecture best-effort de la version installée — quelques tentatives courtes, même pattern
+    que les autres lectures au tout premier affichage du menu (le serveur node vient de
+    démarrer, course possible)."""
+    for attempt in range(3):
+        if attempt > 0:
+            time.sleep(0.2)
         try:
-            icon.notify("Impossible de sauvegarder les paramètres.", APP_NAME)
+            with urllib.request.urlopen(STATUS_URL, timeout=1) as resp:
+                version = json.loads(resp.read().decode("utf-8")).get("version")
+                if version:
+                    return version
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+    return "?"
+
+
+def _fetch_update_check(force: bool):
+    """Retourne (current_version, latest_version, update_available) ou None si injoignable."""
+    url = f"{UPDATE_CHECK_URL}?force=true" if force else UPDATE_CHECK_URL
+    try:
+        with urllib.request.urlopen(url, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("current_version"), data.get("latest_version"), bool(data.get("update_available"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+# État partagé lu par le lambda `enabled=` de "Mettre à jour…" (cf. _build_menu) — pystray
+# n'appelle ce lambda que lorsqu'on force explicitement un rafraîchissement via
+# `icon.update_menu()` (pas à chaque ouverture, contrairement à `checked=`), d'où le poll
+# périodique ci-dessous plutôt qu'une simple lecture réseau dans le lambda lui-même.
+_update_state = {"available": False}
+
+
+def _refresh_update_availability(icon):
+    result = _fetch_update_check(force=False)
+    _update_state["available"] = bool(result and result[2])
+    icon.update_menu()
+
+
+def _update_poll_loop(icon):
+    while True:
+        time.sleep(300)
+        _refresh_update_availability(icon)
+
+
+def _check_for_update(icon, item):
+    result = _fetch_update_check(force=True)
+    _update_state["available"] = bool(result and result[2])
+    icon.update_menu()
+    if result is None:
+        message = "Impossible de contacter GitHub pour vérifier les mises à jour."
+    else:
+        current, latest, available = result
+        if available and latest:
+            message = f"Version {latest} disponible (actuelle : {current})."
+        else:
+            message = f"Vous utilisez déjà la dernière version ({current})."
+    try:
+        icon.notify(message, APP_NAME)
+    except Exception:
+        pass
+
+
+def _trigger_update(icon, item):
+    result = _fetch_update_check(force=True)
+    _update_state["available"] = bool(result and result[2])
+    icon.update_menu()
+    if result is None or not result[2]:
+        try:
+            icon.notify("Vous utilisez déjà la dernière version.", APP_NAME)
         except Exception:
-            pass  # notify() dépend du backend desktop, pas garanti partout
+            pass
+        return
+
+    # Priorité à la page d'import CD du RadioStation appairé (marque reconnue par l'utilisateur,
+    # affiche déjà le même bandeau de MAJ automatiquement) — fallback GitHub Releases si
+    # l'application n'est pas encore appairée.
+    server_url = _fetch_paired_server_url()
+    target = f"{server_url.rstrip('/')}/admin/import/cd" if server_url \
+        else "https://github.com/jduffas/radiostation-import-studio/releases/latest"
+    subprocess.Popen(["xdg-open", target])
 
 
 def _quit_app(icon, item):
@@ -353,14 +463,16 @@ def _build_menu():
     return pystray.Menu(
         pystray.MenuItem(APP_NAME,                             None, enabled=False),
         pystray.MenuItem(f"Serveur actif — port {PORT}",      None, enabled=False),
+        pystray.MenuItem(f"Version {_fetch_app_version()}",   None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Importer un CD…", _open_import_window),
+        pystray.MenuItem("Nouvel import…", _open_import_window),
         pystray.MenuItem("Ouvrir RadioStation dans le navigateur", _open_browser),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Vérifier la mise à jour", _check_for_update),
         pystray.MenuItem(
-            "Analyse vocale (zones jingle)",
-            _toggle_vocal_analysis,
-            checked=lambda item: _fetch_vocal_analysis_enabled(),
+            "Mettre à jour…",
+            _trigger_update,
+            enabled=lambda item: _update_state["available"],
         ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
@@ -406,6 +518,8 @@ def main():
         _serve_pairing_socket(pairing_socket, icon)
         if pairing_url:
             threading.Thread(target=_handle_pairing_url, args=(pairing_url, icon), daemon=True).start()
+        threading.Thread(target=_refresh_update_availability, args=(icon,), daemon=True).start()
+        threading.Thread(target=_update_poll_loop, args=(icon,), daemon=True).start()
 
     icon.run(setup=_on_ready_with_pairing)
 

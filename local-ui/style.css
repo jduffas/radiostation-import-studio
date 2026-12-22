@@ -38,6 +38,22 @@ body {
   margin: 0;
 }
 
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.vocal-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  color: var(--text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+
 .pairing-indicator {
   font-size: 0.85rem;
   color: var(--text-dim);
@@ -143,6 +159,51 @@ main {
   background: #000;
 }
 
+/* Tête de lecture : le style par défaut de wavesurfer (trait fin gris clair) se noie dans
+   les régions colorées — triangle repère + couleur vive pour la rendre reconnaissable. */
+#waveform ::part(cursor) {
+  background-color: #ffd600 !important;
+  width: 2px !important;
+}
+/* top:0 (pas de valeur négative) : le conteneur interne de scroll de wavesurfer a
+   `overflow-y:hidden` (nécessaire pour le zoom horizontal, cf. waveZoom) — un triangle placé
+   au-dessus de la piste (top négatif) serait rogné et invisible. Ancré à l'intérieur, en
+   haut de la piste, pointe vers le bas sur le trait du curseur. */
+#waveform ::part(cursor)::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 0;
+  height: 0;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 8px solid #ffd600;
+}
+
+/* Zone bleue (trim-keep) : contour visible même à pleine largeur (sinon "tout est bleu"
+   sans bord repérable) ; poignées de bord passées au gris clair et sous les marqueurs
+   DÉBUT/TRANSITION en z-index — par défaut elles se superposaient pixel pour pixel avec le
+   marqueur TRANSITION en bord de piste, et gagnaient le survol/drag (z-index plus élevé),
+   ce qui faisait déplacer le bord de coupe au lieu du point de transition attendu.
+   ⚠️ Syntaxe ::part() OBLIGATOIRE (comme ::part(cursor) ci-dessus) : ces éléments vivent
+   dans le shadow DOM de wavesurfer — un sélecteur descendant `#waveform [part~="…"]` ne
+   les atteint JAMAIS (bug réel : contours/z-index silencieusement sans effet, marqueurs
+   invisibles, drag volé par la poignée — démontré par tests/zoom-tests.js le 16 juil 2026).
+   ::part(region) ne matche que la zone bleue : les marqueurs exposent part="marker …". */
+#waveform ::part(region) {
+  border-top: 2px solid rgba(74, 144, 226, 0.6) !important;
+  border-bottom: 2px solid rgba(74, 144, 226, 0.6) !important;
+}
+#waveform ::part(region-handle) {
+  z-index: 1 !important;
+  border-color: rgba(255, 255, 255, 0.55) !important;
+}
+#waveform ::part(marker) {
+  z-index: 4 !important;
+}
+
 .controls-bar {
   display: flex;
   justify-content: space-between;
@@ -154,6 +215,19 @@ main {
 }
 
 .playback-group { display: flex; gap: 8px; }
+
+.zoom-group { display: flex; align-items: center; gap: 6px; }
+
+.zoom-slider { width: 130px; }
+.zoom-slider:disabled { opacity: 0.4; }
+
+.zoom-level {
+  font-family: 'Courier New', monospace;
+  font-size: 0.85rem;
+  color: var(--text-dim);
+  min-width: 2.4em;
+  text-align: center;
+}
 
 .btn-ctrl {
   background: #333;
@@ -258,4 +332,326 @@ code {
   padding: 2px 6px;
   border-radius: 4px;
   font-size: 0.85em;
+}
+
+.mode-select {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.mode-btn {
+  flex: 1;
+  min-width: 220px;
+  padding: 20px;
+  font-size: 1.05rem;
+}
+
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 40px 20px;
+  border: 2px dashed var(--text-dimmer);
+  border-radius: 8px;
+  text-align: center;
+  color: var(--text-dim);
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.dropzone p {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.dropzone-active {
+  border-color: var(--blue);
+  background: rgba(74, 144, 226, 0.08);
+  color: var(--text);
+}
+
+.dropzone-disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+#files-upload-status {
+  color: var(--text-dim);
+  font-size: 0.9rem;
+  margin-top: 8px;
+}
+
+/* ── Éditeur unifié (v1.7) : sélecteur d'outils (boutons) + panneaux ────────── */
+
+.mode-tabs {
+  display: flex;
+  gap: 8px;
+  padding: 12px 24px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid #333;
+}
+
+.mode-tab {
+  background: #222;
+  color: var(--text-dim);
+  border: 1px solid #333;
+  border-radius: 6px;
+  padding: 8px 14px;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.mode-tab:hover { color: var(--text); border-color: #4a4a4a; }
+
+.mode-tab.active {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #fff;
+  font-weight: 600;
+}
+
+#mode-panel { padding: 0 24px 12px; }
+
+.mode-hint { padding: 12px 0 4px; }
+
+.panel-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 6px 0;
+}
+
+.panel-info {
+  color: var(--text-dim);
+  font-size: 0.9rem;
+}
+
+.vocal-loading-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px 16px;
+  background: rgba(255, 152, 0, 0.14);
+  border: 1px solid rgba(255, 152, 0, 0.5);
+  border-radius: 6px;
+  color: #ffb74d;
+  font-size: 1rem;
+}
+
+.vocal-spinner {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  border: 3px solid rgba(255, 183, 77, 0.3);
+  border-top-color: #ffb74d;
+  border-radius: 50%;
+  animation: vocal-spin 0.8s linear infinite;
+}
+
+@keyframes vocal-spin {
+  to { transform: rotate(360deg); }
+}
+
+.cut-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.cut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: rgba(244, 67, 54, 0.08);
+  border: 1px solid rgba(244, 67, 54, 0.35);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 0.9rem;
+}
+
+.volume-row { gap: 24px; }
+
+.panel-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+  color: var(--text-dim);
+}
+
+.panel-field strong { color: var(--text); min-width: 64px; }
+
+.panel-field input[type="range"] { width: 180px; accent-color: var(--blue); }
+
+.panel-field input[type="number"] {
+  width: 64px;
+  background: #222;
+  color: var(--text);
+  border: 1px solid #333;
+  border-radius: 4px;
+  padding: 4px 6px;
+}
+
+.panel-field select {
+  background: #222;
+  color: var(--text);
+  border: 1px solid #333;
+  border-radius: 4px;
+  padding: 4px 6px;
+}
+
+.dot-orange { background: #ff9800; }
+
+/* ── Courbe d'automation de volume superposée à la waveform (v1.9) ──────────── */
+
+#waveform { position: relative; }
+
+.vol-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6; /* au-dessus du conteneur de régions wavesurfer (z-index 5) */
+  pointer-events: none; /* seuls la ligne et les points captent (pointer-events explicites) */
+  user-select: none;
+}
+
+.vol-overlay.vol-locked * { pointer-events: none !important; }
+
+.vol-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+.vol-grid  { stroke: rgba(255,255,255,0.08); stroke-width: 1; }
+.vol-zero  { stroke: rgba(255,220,80,0.5); stroke-width: 1.5; stroke-dasharray: 5 3; }
+.vol-label { fill: rgba(255,255,255,0.3); font-size: 9px; font-family: monospace; }
+.vol-fill  { fill: rgba(255,210,60,0.15); }
+.vol-line  { fill: none; stroke: #ffd940; stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+
+.vol-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 16; /* zone de clic confortable ~8px de chaque côté */
+  pointer-events: stroke;
+  cursor: crosshair;
+}
+
+.vol-point {
+  fill: #ffd940;
+  stroke: #fff;
+  stroke-width: 1.5;
+  pointer-events: all;
+  cursor: grab;
+}
+
+.vol-point:hover { fill: #fff; stroke: #ffd940; }
+
+.vol-clear-btn {
+  /* bottom (pas top) : les poignées de fondu occupent les deux coins hauts de la
+     waveform en mode volume — éviter la superposition. */
+  position: absolute;
+  bottom: 4px;
+  right: 4px;
+  z-index: 7;
+  pointer-events: all;
+  background: rgba(20,20,20,0.85);
+  border: 1px solid #555;
+  color: #f99;
+  padding: 2px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.vol-clear-btn:hover { border-color: #f66; color: #f66; }
+
+/* ── Poignées de fondu draggables « façon Pro Tools » (parité site v?.??) ───── */
+
+.fade-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 8; /* au-dessus de la courbe de volume (z-index 6) */
+  pointer-events: none;
+  user-select: none;
+}
+
+.fade-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
+
+/* #7ec8e3 (pas --blue) : --blue = #4a90e2 est EXACTEMENT waveColor de la waveform
+   (même teinte) → poignée/courbe invisibles, noyées dans les barres (signalé par
+   l'utilisateur). Même accent clair que FadeHandlesOverlay.vue du site. */
+.fade-fill { fill: rgba(126, 200, 227, 0.22); }
+.fade-dash {
+  fill: none;
+  stroke: #7ec8e3;
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+  stroke-linecap: round;
+}
+
+.fade-handle-hit { cursor: ew-resize; pointer-events: all; }
+
+.fade-handle {
+  fill: #7ec8e3;
+  stroke: #111;
+  stroke-width: 2;
+}
+
+.fade-handle-hit:hover .fade-handle:not(.fade-handle-active) { fill: #7db3ee; }
+.fade-handle-active { fill: #ffd940 !important; }
+
+/* Overlay bloquant "Tout envoyer" (pistes CD / fichiers) — même langage visuel que l'overlay
+   de mise à jour du site (frontend/src/components/settings/SettingsSysteme.vue) */
+.send-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(0, 0, 0, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.send-overlay-card {
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 16px;
+  padding: 40px 36px 32px;
+  max-width: 420px;
+  width: 90%;
+  text-align: center;
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.send-overlay-spinner {
+  width: 54px;
+  height: 54px;
+  border: 5px solid rgba(255, 255, 255, 0.15);
+  border-top-color: var(--cyan);
+  border-radius: 50%;
+  animation: send-overlay-spin 0.9s linear infinite;
+}
+
+@keyframes send-overlay-spin { to { transform: rotate(360deg); } }
+
+.send-overlay-title { font-size: 1.1rem; font-weight: 600; margin: 0; }
+.send-overlay-count { font-size: 0.9rem; color: var(--text-dim); margin: 0; }
+
+.send-overlay-progress-bar {
+  width: 100%;
+  height: 8px;
+  background: var(--panel-3);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.send-overlay-progress-fill {
+  height: 100%;
+  background: var(--cyan);
+  transition: width 0.3s;
 }
