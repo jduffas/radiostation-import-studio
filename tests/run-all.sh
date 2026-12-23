@@ -20,7 +20,12 @@ for s in $SUITES; do node "$s.js" > ".tmp/logs/$s.log" 2>&1 & PIDS+=($!); done
 FAILED=0; i=0
 for s in $SUITES; do
   if wait "${PIDS[$i]}"; then echo "OK     $s — $(grep -E ' ok, ' ".tmp/logs/$s.log" | tail -1)"
-  else FAILED=1; echo "ÉCHEC  $s"; grep -vE '^  ok' ".tmp/logs/$s.log" | tail -30; fi
+  else
+    FAILED=1; echo "ÉCHEC  $s"
+    DETAIL=$(grep -vE '^  ok' ".tmp/logs/$s.log" | tail -30 || true); echo "$DETAIL"
+    # GitHub Actions : annotation lisible sans ouvrir le journal
+    if [ -n "$GITHUB_ACTIONS" ]; then echo "::error title=$s::$(echo "$DETAIL" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; fi
+  fi
   i=$((i+1))
 done
 [ $FAILED = 0 ] && echo "SUITE COMPLÈTE OK"
