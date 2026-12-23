@@ -34,12 +34,9 @@ async function waitUp(url, ms = 8000) {
   fs.mkdirSync(TMP, { recursive: true });
   fs.mkdirSync(path.join(HOME, '.radiostation-import-studio'), { recursive: true });
   // Appairage pré-rempli (sinon écran "non connectée")
-  // normalize_on_import_enabled: false — sinon l'upload de fixture (Phase 4) serait
-  // auto-normalisé à -14 LUFS avant même le clic sur le bouton manuel « Normaliser » plus
-  // bas, qui a justement besoin d'un fichier resté à son niveau d'origine pour vérifier son
-  // propre calcul de gain (test dédié, distinct de la normalisation auto à l'import).
+  // normalize_on_import_enabled : réglage d'une version antérieure, doit rester sans effet
   fs.writeFileSync(path.join(HOME, '.radiostation-import-studio', 'settings.json'),
-    JSON.stringify({ fast_rip_enabled: false, normalize_on_import_enabled: false, server_url: STUB, device_token: 'tok-ui' }));
+    JSON.stringify({ fast_rip_enabled: false, normalize_on_import_enabled: true, server_url: STUB, device_token: 'tok-ui' }));
 
   const stub = spawn('node', [path.join(SCRATCH, 'stub-backend.js')], { stdio: 'ignore', env: { ...process.env, STUB_PORT: String(STUB_PORT) } });
   const srv = spawn('node', ['main.js'], {
@@ -208,12 +205,11 @@ async function waitUp(url, ms = 8000) {
   await page.waitForSelector('#vol-slider', { timeout: 5000 });
   check('UI fichiers: bouton détection silences absent en mode volume', !(await page.isVisible('#btn-auto-cue')));
 
-  // ---- Bouton Normaliser (-14 LUFS) — PLAN-NORMALIZE-EDITEURS.md volet 1 ----
-  // Fixture "Nice Song.wav" = sinus 440Hz 10s, mesuré ffmpeg ebur128 = -21.8 LUFS,
-  // peak -21.1 dBFS → gain attendu = -14-(-21.8) = +7.8 dB, cap anti-crête (+20.1 dB)
-  // non atteint. Bloc isolé : restaure le tool volume à l'état d'avant (slider -6.0,
-  // vérifié plus loin ligne ~257) via #btn-reset avant de continuer le flux existant.
-  check('UI fichiers: bouton Normaliser visible en mode volume', await page.isVisible('#btn-normalize'));
+  // ---- Niveau affiché, plus de bouton Normaliser : le gain est appliqué à la diffusion ----
+  check('UI fichiers: ni bouton ni case Normaliser', await page.locator('#btn-normalize, #normalize-toggle').count() === 0);
+  const levelInfo = await page.textContent('#loudness-info');
+  check('UI fichiers: niveau mesuré affiché', levelInfo.includes('-21.8 LUFS') && levelInfo.includes('dBTP'), levelInfo);
+  check('UI fichiers: volume à 0 au départ', (await page.textContent('#vol-value')).includes('0.0'));
   const waveformSignatureApp = () => page.evaluate(() => {
     // wavesurfer rend dans un shadow DOM (élément custom) — querySelector natif ne le
     // traverse pas (contrairement aux locators Playwright, ex. page.$eval('#waveform audio')
@@ -228,31 +224,18 @@ async function waitUp(url, ms = 8000) {
     for (let i = 0; i < data.length; i += 4) sum += data[i] + data[i + 1] + data[i + 2];
     return sum;
   });
-  const sigBeforeNorm = await waveformSignatureApp();
-  await page.click('#btn-normalize');
+  const sigBefore = await waveformSignatureApp();
+  await page.$eval('#vol-slider', el => { el.value = '8'; el.dispatchEvent(new Event('input')); });
   await sleep(200);
-  const normFeedback = await page.textContent('#normalize-feedback');
-  console.log(`      (info) ${normFeedback}`);
-  check('UI fichiers: clic Normaliser affiche mesure/gain', /Mesuré/.test(normFeedback), normFeedback);
-  const gainMatch = normFeedback.match(/Gain\s*:\s*([+-][\d.]+)\s*dB/);
-  const gainShown = gainMatch ? parseFloat(gainMatch[1]) : null;
-  check('UI fichiers: gain Normaliser cohérent (sinus plein volume -21.8 LUFS -> cible -14)',
-    gainShown !== null && Math.abs(gainShown - 7.8) <= 1.5, String(gainShown));
-  check('UI fichiers: #vol-value cohérent avec le gain calculé',
-    gainShown !== null && (await page.textContent('#vol-value')).includes(gainShown.toFixed(1)));
-  const sigAfterNorm = await waveformSignatureApp();
-  check('UI fichiers: waveform redessinée après clic Normaliser (échelle réelle x gain)',
-    sigBeforeNorm !== null && sigAfterNorm !== null && sigBeforeNorm !== sigAfterNorm,
-    `avant=${sigBeforeNorm} après=${sigAfterNorm}`);
+  const sigGain = await waveformSignatureApp();
+  check('UI fichiers: waveform redessinée avec le gain', sigBefore !== null && sigGain !== null && sigBefore !== sigGain,
+    `avant=${sigBefore} après=${sigGain}`);
 
   // Réinitialiser (scopé volume) remet le gain à 0 ET restaure l'affichage waveform
   await page.click('#btn-reset');
-  const volAfterNormReset = await page.textContent('#vol-value');
-  check('UI fichiers: Réinitialiser (scopé volume) remet le gain à 0', volAfterNormReset.includes('0.0'), volAfterNormReset);
-  const sigAfterReset = await waveformSignatureApp();
-  check('UI fichiers: waveform restaurée après Réinitialiser', sigAfterReset !== sigAfterNorm,
-    `après-normalize=${sigAfterNorm} après-reset=${sigAfterReset}`);
-  check('UI fichiers: Normaliser sans erreur JS', pageErrors.length === 0, pageErrors.join(' ; '));
+  const volAfterGainReset = await page.textContent('#vol-value');
+  check('UI fichiers: Réinitialiser (scopé volume) remet le gain à 0', volAfterGainReset.includes('0.0'), volAfterGainReset);
+  check('UI fichiers: waveform restaurée après Réinitialiser', await waveformSignatureApp() !== sigGain);
 
   await page.$eval('#vol-slider', el => { el.value = '-6'; el.dispatchEvent(new Event('input')); });
   check('UI fichiers: mode volume, -6.0 dB affiché', (await page.textContent('#vol-value')).includes('-6.0'));
@@ -365,6 +348,7 @@ async function waitUp(url, ms = 8000) {
   const last = await (await fetch(`${STUB}/_last`)).json();
   const imp = last.find(x => x.url === '/api/importer/import');
   check('UI fichiers: /import reçu par le backend avec titre + cue', !!imp && imp.payload.title === 'Nice Song' && 'cue_in_seconds' in imp.payload, JSON.stringify(imp?.payload));
+  check('UI fichiers: LUFS + crête vraie transmis', typeof imp?.payload.loudness_lufs === 'number' && typeof imp?.payload.true_peak_dbtp === 'number', JSON.stringify(imp?.payload));
   check('UI fichiers: année invalide "abc" omise du payload', !!imp && !('year' in imp.payload), JSON.stringify(imp?.payload));
   check('UI fichiers: BPM transmis si détecté', !!imp && (imp.payload.bpm === undefined || typeof imp.payload.bpm === 'number'), JSON.stringify(imp?.payload.bpm));
 

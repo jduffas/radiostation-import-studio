@@ -97,13 +97,8 @@ async function j(url, opts) {
   // ── Settings ──
   let s = await j(`${BASE}/settings`);
   check('GET /settings défauts', s.status === 200 && s.body.fast_rip_enabled === false, JSON.stringify(s.body));
-  check('GET /settings normalize_on_import_enabled actif par défaut', s.body.normalize_on_import_enabled === true, JSON.stringify(s.body));
   s = await j(`${BASE}/settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fast_rip_enabled: 'yes', ignored_key: 123 }) });
   check('POST /settings coercition bool + clé inconnue ignorée', s.body.fast_rip_enabled === true && s.body.ignored_key === undefined, JSON.stringify(s.body));
-  s = await j(`${BASE}/settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ normalize_on_import_enabled: false }) });
-  check('POST /settings désactive normalize_on_import_enabled', s.body.normalize_on_import_enabled === false, JSON.stringify(s.body));
-  s = await j(`${BASE}/settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ normalize_on_import_enabled: true }) });
-  check('POST /settings réactive normalize_on_import_enabled', s.body.normalize_on_import_enabled === true, JSON.stringify(s.body));
   s = await j(`${BASE}/settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ vocal_analysis_level: 'precise_eco' }) });
   check('POST /settings niveau analyse accepté', s.body.vocal_analysis_level === 'precise_eco', JSON.stringify(s.body));
   s = await j(`${BASE}/settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ vocal_analysis_level: 'turbo' }) });
@@ -222,6 +217,17 @@ async function j(url, opts) {
   s = await j(`${BASE}/files/analyze-loudness`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file_id: fidPad, cue_in_seconds: 2 }) });
   check('/files/analyze-loudness: valeurs plausibles', s.status === 200 && s.body.loudness_lufs != null && s.body.loudness_lufs >= -60 && s.body.loudness_lufs <= 0
     && s.body.energy >= 1 && s.body.energy <= 5 && ['fade', 'cold', 'sustain'].includes(s.body.end_type) && ['hit', 'build', 'ambient'].includes(s.body.start_type), JSON.stringify(s.body));
+
+  check('/files/analyze-loudness: crête vraie fournie', typeof s.body.true_peak_dbtp === 'number', JSON.stringify(s.body));
+
+  // ── Niveau : mesuré à l'entrée, fichier jamais réécrit (mp3 compris) ──
+  for (const name of ['real-like.mp3', 'quiet-intro.wav']) {
+    const buf = fs.readFileSync(path.join(__dirname, '.tmp', 'fixtures', name));
+    const up = await j(`${BASE}/files/upload`, { method: 'POST', body: mkFd(name, buf) });
+    check(`/files/upload ${name}: LUFS + crête mesurés`, up.body.loudness_lufs < 0 && typeof up.body.true_peak_dbtp === 'number', JSON.stringify(up.body));
+    const kept = Buffer.from(await (await fetch(`${BASE}/files/preview/${up.body.file_id}`)).arrayBuffer());
+    check(`/files/upload ${name}: fichier intact`, kept.equals(buf), `${kept.length} vs ${buf.length}`);
+  }
 
   // ── /files/finish : échec réseau → fichiers conservés, retry OK ──
   await j(`${STUB}/_reset`, { method: 'POST', body: '{}' });

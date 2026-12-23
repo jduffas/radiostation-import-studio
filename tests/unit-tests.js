@@ -15,7 +15,7 @@ src += `\nmodule.exports = { parseToc, computeMbDiscId, isVersionNewer, parseFil
   _parseAstats, _computeVocalZones, isAllowedOrigin, parseMultipart, trimWavFile, msfToLba,
   detectEnergyFromMean, probeLocalDurationSeconds, normalizeEditPayload, buildEditFilter,
   editNeedsFullPass, applyAudioEdit, buildVolumeExpr, parseSilenceCue,
-  parseWindowsCdDrive, parseMbRelease, linearLoudnormTargets, performAutoNormalize, probeAudio,
+  parseWindowsCdDrive, parseMbRelease, parseLoudnessSummary, measureLoudness,
   buildMultipart, isLocalHost, ripTrackDd };\n`;
 fs.writeFileSync(OUT, src);
 
@@ -327,15 +327,21 @@ TOTAL   46442 [10:19.17]    (audio only)
   check('MusicBrainz: année + isrc', mb.year === 1982 && mb.tracks[0].isrc === 'GB1');
   check('MusicBrainz: aucune release → null', M.parseMbRelease({ releases: [] }, 'x') === null);
 
-  // ---- normalisation : toujours un gain constant, à la fréquence d'origine ----
-  const peaky = path.join(__dirname, '.tmp', 'peaky-copy.wav');
-  fs.copyFileSync(path.join(FIX, 'peaky.wav'), peaky);
-  await M.performAutoNormalize(peaky);
-  const pi = await M.probeAudio(peaky);
-  check('normalisation: reste en 44,1 kHz (pas 192)', pi.sampleRate === 44100, JSON.stringify(pi));
-  const lt = M.linearLoudnormTargets({ input_i: '-25', input_tp: '-3', input_lra: '16.2' });
-  check('normalisation: gain plafonné par la crête, LRA élargi', Math.abs(lt.targetI + 23.05) < 0.001 && lt.targetLra >= 16.2, JSON.stringify(lt));
-  check('normalisation: titre fort → gain plein', M.linearLoudnormTargets({ input_i: '-8', input_tp: '0.5', input_lra: '5' }).targetI === -14);
+  // ---- niveau : mesuré, jamais appliqué ----
+  const peaky = path.join(FIX, 'peaky.wav');
+  const before = fs.readFileSync(peaky);
+  const pk = await M.measureLoudness(peaky);
+  check('niveau: LUFS + crête vraie mesurés', Math.abs(pk.loudness_lufs + 24.9) < 0.3 && Math.abs(pk.true_peak_dbtp + 3.2) < 0.3, JSON.stringify(pk));
+  check('niveau: fichier inchangé', before.equals(fs.readFileSync(peaky)));
+  const qi = await M.measureLoudness(path.join(FIX, 'quiet-intro.wav'));
+  check('niveau: intro calme → résumé final, pas une valeur transitoire', Math.abs(qi.loudness_lufs + 15.7) < 1, JSON.stringify(qi));
+  const none = await M.measureLoudness('/inexistant.wav');
+  check('niveau: fichier illisible → null', none.loudness_lufs === null && none.true_peak_dbtp === null);
+  const summary = (i, tp) => `Summary:\n\n  Integrated loudness:\n    I:  ${i} LUFS\n    Threshold: 0 LUFS\n\n  True peak:\n    Peak:  ${tp} dBFS\n`;
+  const two = M.parseLoudnessSummary(summary('-70.0', '-inf') + summary('-8.6', '0.4'));
+  check('niveau: deux résumés → le dernier', two.loudness_lufs === -8.6 && two.true_peak_dbtp === 0.4, JSON.stringify(two));
+  const silence = M.parseLoudnessSummary(summary('-70.0', '-inf'));
+  check('niveau: silence → null', silence.loudness_lufs === null && silence.true_peak_dbtp === null, JSON.stringify(silence));
 
   // ---- multipart : taille annoncée exacte, guillemets échappés ----
   const mpart = M.buildMultipart([{ name: '"Heroes".wav', filePath: peaky }], '[]');

@@ -51,7 +51,7 @@ try {
 // État du rip en cours
 // ============================================================
 
-// status : idle | detecting | ripping | normalizing | trimming | uploading | done | error
+// status : idle | detecting | ripping | measuring | trimming | uploading | done | error
 // canRetryUpload : en 'error', true si les pistes rippées sont encore là (échec d'envoi)
 function initialRipState(status = 'idle') {
   return {
@@ -61,6 +61,7 @@ function initialRipState(status = 'idle') {
     progress: 0,
     fileIds: [],
     filesMetadata: [],
+    filesLoudness: [], // [{loudness_lufs, true_peak_dbtp}], même ordre que fileIds
     mbMetadata: null,
     error: null,
     canRetryUpload: false,
@@ -98,12 +99,9 @@ const SETTINGS_PATH = path.join(SETTINGS_DIR, 'settings.json');
 // l'app. Jamais écrit ; la prochaine sauvegarde va dans SETTINGS_PATH.
 const LEGACY_SETTINGS_PATH = path.join(os.homedir(), '.radiostation-cd-ripper', 'settings.json');
 
-// Valeurs par défaut fusionnées à la lecture — garantit qu'un settings.json déjà existant
-// (créé par une version antérieure de l'app, sans cette clé) active quand même la
-// normalisation auto par défaut, au lieu de la voir retomber à `undefined` (falsy).
+// Valeurs par défaut fusionnées à la lecture (settings.json créé par une version antérieure).
 const DEFAULT_SETTINGS = {
   fast_rip_enabled: false, vocal_analysis_level: 'fast',
-  normalize_on_import_enabled: true,
 };
 
 function loadSettings() {
@@ -1117,8 +1115,8 @@ async function getTocWithMb() {
 // Workflow principal
 // ============================================================
 
-// Sans réglage explicite, ffmpeg réencode mp3/aac à 128 kbit/s : chaque coupe, montage ou
-// normalisation dégradait nettement le fichier. Mêmes réglages que le backend
+// Sans réglage explicite, ffmpeg réencode mp3/aac à 128 kbit/s : chaque coupe ou
+// montage dégradait nettement le fichier. Mêmes réglages que le backend
 // (audio_normalize.py::_CODEC_ARGS), AAC aligné sur /files/convert.
 const OUTPUT_CODEC_ARGS = {
   '.mp3': ['-c:a', 'libmp3lame', '-q:a', '2'],
@@ -1491,142 +1489,38 @@ function getVolumeStats(filePath, { startOffset, duration } = {}) {
   });
 }
 
-// Port de audio_analysis.py::_detect_loudness_lufs (ffmpeg ebur128).
-function detectLoudnessLufs(filePath) {
-  return new Promise((resolve) => {
-    const proc = spawn(FFMPEG, ['-i', filePath, '-filter_complex', 'ebur128=peak=true', '-f', 'null', NULL_OUTPUT]);
-    let stderr = '';
-    proc.stderr.on('data', d => { stderr += d.toString(); });
-    proc.on('error', () => resolve(null));
-    proc.on('close', () => {
-      // Ne lire QUE le "I:" du bloc "Summary" final ("Integrated loudness:\n    I: X LUFS"),
-      // JAMAIS les lignes "I:" par bloc affichées pendant l'analyse (une par ~100ms, valeur
-      // CUMULATIVE pas encore convergée en début de fichier). ⚠️ Cette fonction prétendait
-      // à tort être un "port fidèle" du backend : elle avait gardé l'ANCIENNE regex
-      // ligne-par-ligne que audio_analysis.py::_detect_loudness_lufs a corrigée depuis (cf.
-      // mémoire normalize_editors_lufs_feature "Bug 2") — jamais reportée ici. Sur un titre
-      // avec une intro quasi silencieuse, la valeur retenue pouvait être fausse de PLUSIEURS
-      // DIZAINES de LU (mesuré : -44.7 annoncé au lieu de -15.7 réel sur une fixture de
-      // test), le gain de normalisation auto saturant alors au clamp ±24 dB — pas un simple
-      // écart de mesure de <1 dB comme les autres bugs déjà documentés dans ce fichier.
-      // DERNIER résumé : ffmpeg 6.0 (celui livré avec l'app) en affiche deux, le premier vide
-      // (-70 LUFS) — lire le premier donnait « aucune mesure » à chaque fois.
-      const m = [...stderr.matchAll(/Integrated loudness:\s*\n\s*I:\s*([-\d.]+)\s*LUFS/g)].pop();
-      if (m) {
-        const lufs = parseFloat(m[1]);
-        if (lufs >= -60 && lufs <= 0) return resolve(Math.round(lufs * 10) / 10);
-      }
-      resolve(null);
-    });
-  });
-}
-
-// Normalisation automatique à l'import — réglage local à l'app (`normalize_on_import_enabled`,
-// indépendant du réglage équivalent côté site : pas d'appairage réseau garanti au lancement).
-const AUTO_NORMALIZE_TARGET_LUFS = -14;
-const AUTO_NORMALIZE_TRUE_PEAK_DBTP = -1.0; // même seuil anti-écrêtage que le reste du code (peak+gain <= -1 dBFS)
-const AUTO_NORMALIZE_SKIP_THRESHOLD_DB = 0.5;
-
-// Mesure ebur128+loudnorm (1re passe, `print_format=json`) — nécessaire pour la 2e passe
-// (measured_I/TP/LRA/thresh + offset repris tels quels, cf. doc ffmpeg loudnorm : réutiliser
-// SES PROPRES mesures, pas une mesure ebur128 indépendante, sous peine d'incohérence).
-function measureLoudnorm(filePath) {
-  return new Promise((resolve) => {
-    const proc = spawn(FFMPEG, [
-      '-i', filePath, '-af',
-      `loudnorm=I=${AUTO_NORMALIZE_TARGET_LUFS}:TP=${AUTO_NORMALIZE_TRUE_PEAK_DBTP}:LRA=11:print_format=json`,
-      '-f', 'null', NULL_OUTPUT,
-    ]);
-    let stderr = '';
-    proc.stderr.on('data', d => { stderr += d.toString(); });
-    proc.on('error', () => resolve(null));
-    proc.on('close', () => {
-      const start = stderr.indexOf('{');
-      const end = stderr.lastIndexOf('}');
-      if (start === -1 || end === -1) return resolve(null);
-      try {
-        const j = JSON.parse(stderr.slice(start, end + 1));
-        const inputI = parseFloat(j.input_i);
-        if (!Number.isFinite(inputI) || inputI < -70 || inputI > 0) return resolve(null);
-        resolve(j);
-      } catch { resolve(null); }
-    });
-  });
-}
-
-// Cibles pour lesquelles loudnorm reste un simple gain constant : le gain est plafonné par la
-// marge de crête (le titre reste alors un peu sous -14 LUFS) et LRA suit celle du titre.
-function linearLoudnormTargets(measured) {
-  const inputI = parseFloat(measured.input_i);
-  const headroom = AUTO_NORMALIZE_TRUE_PEAK_DBTP - parseFloat(measured.input_tp);
-  const wanted = AUTO_NORMALIZE_TARGET_LUFS - inputI;
-  // 0.05 dB de marge : loudnorm compare avec des mesures arrondies au centième. Titre déjà
-  // au-dessus de la crête cible et trop faible : on n'y touche pas (gain 0).
-  const gain = wanted > 0 ? Math.max(0, Math.min(wanted, headroom - 0.05)) : Math.min(wanted, headroom - 0.05);
+// Niveau d'un son : loudness intégrée EBU R128 + crête vraie. MESURE SEULE, le fichier n'est
+// jamais réécrit : RadioStation enregistre la mesure en base et applique le gain à la
+// diffusion (docs/PLAN-GAIN-PAR-TITRE.md du serveur). Mêmes règles que son
+// services/loudness.py — garder les deux synchronisés :
+// - lire le résumé final, jamais les lignes par bloc (cumul non convergé) ;
+// - le DERNIER résumé : le ffmpeg 6.0 livré peut en afficher deux, le premier vide (-70).
+// Champ à null = échec de la mesure, ou rien à mesurer (silence, son de moins de 400 ms).
+function parseLoudnessSummary(output) {
+  const last = re => {
+    const v = parseFloat([...output.matchAll(re)].pop()?.[1]);
+    return Number.isFinite(v) ? v : null;
+  };
+  const lufs = last(/Integrated loudness:\s*\n\s*I:\s*(\S+)\s*LUFS/g);
   return {
-    targetI: Math.max(-70, inputI + gain),
-    targetLra: Math.min(50, Math.max(11, Math.ceil(parseFloat(measured.input_lra) || 0) + 1)),
+    loudness_lufs: lufs !== null && lufs > -70 && lufs <= 0 ? lufs : null,
+    true_peak_dbtp: last(/True peak:\s*\n\s*Peak:\s*(\S+)\s*dBFS/g),
   };
 }
 
-// Retourne la loudness_lufs RÉELLE du fichier tel qu'il est stocké après cet appel — que le
-// gain ait été appliqué ou skippé (déjà proche de la cible). `null` signifie spécifiquement
-// "aucune mesure disponible" (échec ffmpeg), jamais "rien à faire".
-//
-// ⚠️ Historique de cette fonction (3 bugs trouvés le même jour, signalés par l'utilisateur —
-// écarts +0.8 puis +1.1 dB persistants malgré les 2 premiers correctifs) :
-// 1. Le skip (gain déjà négligeable) renvoyait `null` au lieu de la mesure réelle, privant
-//    l'éditeur de toute mesure serveur pour décider d'ignorer un résidu de remesure client.
-// 2. `detectLoudnessLufs` lisait une valeur ebur128 TRANSITOIRE (résumé pas encore convergé)
-//    au lieu du résumé final — écarts pouvant atteindre plusieurs dizaines de LU sur une
-//    intro calme.
-// 3. (CE fix) Même avec 1+2 corrigés, un simple gain constant (`volume=XdB`) + réencodage à
-//    perte (mp3/aac/ogg, le cas courant) ne retombe PAS sur la cible avec une précision
-//    fiable — mesuré ~0.7 dB de résidu sur une fixture mp3 réelle, MÊME en connaissant le
-//    gain exact nécessaire. Une boucle de passes correctives successives NE CONVERGE PAS
-//    (testé : chaque réencodage mp3 introduit son propre bruit de mesure du même ordre que
-//    la correction recherchée — la boucle "chasse du bruit" au lieu de converger, avec en
-//    prime une dégradation de génération en génération pour rien). Fix : `loudnorm` 2 passes
-//    ffmpeg (measure puis apply avec les valeurs mesurées, `linear=true` = gain constant,
-//    PAS de compression dynamique) — mesuré ~0.2 dB de résidu en UNE seule passe d'écriture
-//    sur la même fixture (vs ~0.7 dB avec `volume=XdB` en une passe). `TP` (true peak,
-//    suréchantillonné) remplace le cap anti-écrêtage manuel basé sur `astats` (peak simple
-//    échantillon).
-// 4. `linear=true` ne réduit PAS le gain si la cible TP est dépassée (ni si la dynamique du
-//    titre excède LRA) : ffmpeg bascule alors en compression dynamique ET sort en 192 kHz.
-//    linearLoudnormTargets() choisit des cibles qui garantissent le mode linéaire.
-async function performAutoNormalize(filePath) {
-  try {
-    const measured = await measureLoudnorm(filePath);
-    if (!measured) return null;
-    const inputI = parseFloat(measured.input_i);
-    if (Math.abs(inputI - AUTO_NORMALIZE_TARGET_LUFS) < AUTO_NORMALIZE_SKIP_THRESHOLD_DB) return Math.round(inputI * 10) / 10;
-
-    const ext = path.extname(filePath);
-    const base = ext ? filePath.slice(0, -ext.length) : filePath;
-    const tmpOut = `${base}.normalize-${Date.now()}${ext}`;
-    const { targetI, targetLra } = linearLoudnormTargets(measured);
-    if (Math.abs(inputI - targetI) < AUTO_NORMALIZE_SKIP_THRESHOLD_DB) return Math.round(inputI * 10) / 10;
-    const { sampleRate } = await probeAudio(filePath);
-    const filter = `loudnorm=I=${targetI.toFixed(2)}:TP=${AUTO_NORMALIZE_TRUE_PEAK_DBTP}:LRA=${targetLra.toFixed(2)}:` +
-      `measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}:` +
-      `measured_thresh=${measured.input_thresh}:offset=0:linear=true`;
-    try {
-      const rateArgs = sampleRate ? ['-ar', String(sampleRate)] : [];
-      await runFfmpeg(['-y', '-i', filePath, '-af', filter, ...rateArgs, ...outputCodecArgs(ext), tmpOut]);
-      fs.renameSync(tmpOut, filePath);
-    } catch (e) {
-      try { fs.unlinkSync(tmpOut); } catch { /* rien à nettoyer */ }
-      throw e;
-    }
-    // Remesure indépendante (ebur128 simple, PAS loudnorm) du fichier tel qu'écrit sur
-    // disque — source de vérité pour la valeur reportée à l'éditeur, ne fait pas confiance
-    // à la prédiction `output_i` de loudnorm.
-    return await detectLoudnessLufs(filePath);
-  } catch (e) {
-    console.error('[autoNormalize]', e.message);
-    return null;
-  }
+function measureLoudness(filePath) {
+  return new Promise((resolve) => {
+    const failed = { loudness_lufs: null, true_peak_dbtp: null };
+    const proc = spawn(FFMPEG, ['-nostdin', '-hide_banner', '-nostats', '-i', filePath, '-map', '0:a:0',
+      '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', NULL_OUTPUT]);
+    let stderr = '';
+    proc.stderr.on('data', d => { stderr += d.toString(); });
+    proc.on('error', () => resolve(failed));
+    proc.on('close', code => {
+      if (code !== 0) console.error('[loudness] mesure échouée :', stderr.slice(-300).trim());
+      resolve(code === 0 ? parseLoudnessSummary(stderr) : failed);
+    });
+  });
 }
 
 // Port de audio_analysis.py::_detect_energy (calibrage RMS moyen → échelle 1-5).
@@ -1767,15 +1661,12 @@ async function doRip(backendUrl, authToken, trackNumbers = null, trackOverrides 
       });
     }
 
-    // ---- Normalisation automatique -14 LUFS (optionnelle, réglage local à l'app) ----
-    if (loadSettings().normalize_on_import_enabled) {
-      ripState.status = 'normalizing';
-      for (let i = 0; i < files.length; i++) {
-        ripState.currentTrack = i + 1;
-        ripState.progress = 60 + Math.round((i / files.length) * 10); // 60→70 %
-        const normalizedLufs = await performAutoNormalize(files[i].filePath);
-        if (normalizedLufs != null) files[i].meta.loudness_lufs = normalizedLufs;
-      }
+    // ---- Mesure du niveau (fichier inchangé) ----
+    ripState.status = 'measuring';
+    for (let i = 0; i < files.length; i++) {
+      ripState.currentTrack = i + 1;
+      ripState.progress = 60 + Math.round((i / files.length) * 10); // 60→70 %
+      files[i].loudness = await measureLoudness(files[i].filePath);
     }
 
     // ---- Pause : coupe physique locale optionnelle (Phase 2b) ----
@@ -1792,9 +1683,8 @@ async function doRip(backendUrl, authToken, trackNumbers = null, trackOverrides 
       // cf. /rip/analyze-vocal), donc toujours null ici tant que l'utilisateur n'a pas
       // cliqué « Analyser la voix » dans le mode « Jingle intérieur » de l'éditeur.
       vocalZones: f.meta.vocal_zones || null,
-      // Mesure post-gain de la normalisation auto (si normalize_on_import_enabled) —
-      // pré-remplit l'affichage "Mesuré" de l'outil Volume sans round-trip ni redécodage.
-      loudnessLufs: f.meta.loudness_lufs ?? null,
+      // Affichée dans l'outil Volume de l'éditeur.
+      loudness: f.loudness,
     }));
     _pendingRip = { backendUrl, authToken, files, rippedPaths };
     return;
@@ -1822,6 +1712,9 @@ async function finishRip() {
     ripState.progress = 90;
     ripState.status = 'uploading';
 
+    // Pistes modifiées dans l'éditeur (cf. /trim) : mesurer le fichier réellement envoyé.
+    for (const f of files) f.loudness ??= await measureLoudness(f.filePath);
+
     const metaArr = files.map(f => f.meta);
     const upResult = await uploadToBackend(
       backendUrl, authToken,
@@ -1831,6 +1724,7 @@ async function finishRip() {
 
     ripState.fileIds = (upResult.files || []).map(f => f.file_id).filter(Boolean);
     ripState.filesMetadata = (upResult.files || []).map(f => f.metadata || {});
+    ripState.filesLoudness = files.map(f => f.loudness);
     ripState.progress = 100;
     ripState.status = 'done';
     // Nettoyage uniquement après succès confirmé — cf. catch ci-dessous : un rip peut
@@ -1892,7 +1786,7 @@ function jsonResp(res, status, data) {
   res.end(body);
 }
 
-const RIP_BUSY = ['detecting', 'ripping', 'normalizing', 'trimming', 'uploading'];
+const RIP_BUSY = ['detecting', 'ripping', 'measuring', 'trimming', 'uploading'];
 
 function httpError(statusCode, message) {
   return Object.assign(new Error(message), { statusCode });
@@ -2062,6 +1956,9 @@ async function handleRequest(req, res) {
       // backend ne place pas la zone jingle au mauvais endroit (l'UI envoie de toute
       // façon la zone explicite remappée via /import, cf. overlay_zone_* côté backend).
       delete file.meta.vocal_zones;
+      file.loudness = null; // remesurée dans finishRip()
+      const shown = ripState.pendingFiles?.find(f => f.trackNumber === trackNumber);
+      if (shown) shown.loudness = null;
       const durationSeconds = await probeLocalDurationSeconds(file.filePath);
       jsonResp(res, 200, { status: 'trimmed', track_number: trackNumber, duration_seconds: durationSeconds });
     } catch (e) {
@@ -2140,12 +2037,7 @@ async function handleRequest(req, res) {
       fs.mkdirSync(dir, { recursive: true });
       const filePath = path.join(dir, `original${ext}`);
       fs.writeFileSync(filePath, filePart.data);
-      // Normalisation automatique -14 LUFS (réglage local à l'app) — avant sonde de durée,
-      // même ordre que le rip CD ; /files/convert partira ensuite d'un fichier déjà normalisé.
-      let loudnessLufs = null;
-      if (loadSettings().normalize_on_import_enabled) {
-        loudnessLufs = await performAutoNormalize(filePath);
-      }
+      const loudness = await measureLoudness(filePath); // mesure seule, fichier inchangé
       const durationSeconds = await probeLocalDurationSeconds(filePath);
       const guessed = parseFilenameTitleArtist(filePart.filename);
       _localFiles.set(id, { dir, filePath, ext, originalName: filePart.filename, convertedPath: null });
@@ -2155,10 +2047,7 @@ async function handleRequest(req, res) {
         duration_seconds: durationSeconds,
         title: guessed.title,
         artist: guessed.artist,
-        // Mesure réelle du fichier tel qu'il est stocké après normalisation auto (gain
-        // appliqué OU skippé si déjà proche de la cible) — null seulement si désactivée ou
-        // échec de mesure. Pré-remplit l'affichage "Mesuré" côté client.
-        loudness_lufs: loudnessLufs,
+        ...loudness,
       });
     } catch (e) {
       return jsonResp(res, 500, { error: e.message });
@@ -2247,15 +2136,15 @@ async function handleRequest(req, res) {
     const targetPath = entry.convertedPath || entry.filePath;
     const cueInSeconds = Number(payload.cue_in_seconds) || 0;
     try {
-      const [loudnessLufs, statsGlobal, endType, startType] = await Promise.all([
-        detectLoudnessLufs(targetPath),
+      const [loudness, statsGlobal, endType, startType] = await Promise.all([
+        measureLoudness(targetPath),
         getVolumeStats(targetPath),
         detectEndType(targetPath),
         detectStartType(targetPath, cueInSeconds),
       ]);
       jsonResp(res, 200, {
         file_id: payload.file_id,
-        loudness_lufs: loudnessLufs,
+        ...loudness,
         energy: detectEnergyFromMean(statsGlobal?.mean),
         end_type: endType,
         start_type: startType,
@@ -2405,7 +2294,6 @@ async function handleRequest(req, res) {
     const updates = {};
     if (payload.vocal_analysis_level !== undefined && ['fast', 'precise', 'precise_eco'].includes(payload.vocal_analysis_level)) updates.vocal_analysis_level = payload.vocal_analysis_level;
     if (payload.fast_rip_enabled !== undefined) updates.fast_rip_enabled = !!payload.fast_rip_enabled;
-    if (payload.normalize_on_import_enabled !== undefined) updates.normalize_on_import_enabled = !!payload.normalize_on_import_enabled;
     if (payload.server_url !== undefined) updates.server_url = String(payload.server_url);
     if (payload.device_token !== undefined) updates.device_token = String(payload.device_token);
     const s = saveSettings(updates);

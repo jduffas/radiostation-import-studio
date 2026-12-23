@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 ./generate-fixtures.sh
 SUITES="unit-tests http-tests vocal-analysis-tests"
 if node -e "require(process.env.PLAYWRIGHT_MODULE || 'playwright')" 2>/dev/null; then
-  SUITES="$SUITES ui-tests zoom-tests normalize-auto-check cd-flow-tests"
+  SUITES="$SUITES ui-tests zoom-tests cd-flow-tests"
 elif [ -n "$REQUIRE_UI" ]; then
   echo "playwright introuvable"; exit 1
 else

@@ -46,7 +46,7 @@ esac
   for (const d of [path.join(HOME, '.radiostation-import-studio'), TMP, BIN]) fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(path.join(BIN, 'cdparanoia'), FAKE, { mode: 0o755 });
   fs.writeFileSync(path.join(HOME, '.radiostation-import-studio', 'settings.json'),
-    JSON.stringify({ server_url: STUB, device_token: 'jeton', normalize_on_import_enabled: false }));
+    JSON.stringify({ server_url: STUB, device_token: 'jeton' }));
   setDisc(2);
 
   const stub = spawn('node', [path.join(__dirname, 'stub-backend.js')], { env: { ...process.env, STUB_PORT } });
@@ -114,6 +114,11 @@ esac
   check('métadonnées saisies transmises', up.metadata[0].title === '"Heroes"' && up.metadata[1].title === 'Été', JSON.stringify(up.metadata));
   await page.click('#btn-send-all');
   await page.waitForSelector('#btn-new-cd', { timeout: 15000 });
+  // Piste 1 baissée de 3 dB dans l'éditeur → remesurée ; piste 2 telle quelle (-14 LUFS)
+  const sent = (await get(`${STUB}/_last`)).filter(r => r.url.endsWith('/import')).map(r => r.payload);
+  check('niveau envoyé avec chaque piste, remesuré après montage',
+    sent.length === 2 && Math.abs(sent[0].loudness_lufs + 17) < 0.3 && Math.abs(sent[1].loudness_lufs + 14) < 0.3
+    && Math.abs(sent[1].true_peak_dbtp - sent[0].true_peak_dbtp - 3) < 0.3, JSON.stringify(sent));
   check('fichiers temporaires supprimés après envoi', !fs.existsSync(path.join(TMP, 'radiostation-import-studio', 'track01.wav')));
 
   // ── CD n°2, inséré aussitôt : ni l'ancien écran, ni l'ancienne table des matières ──

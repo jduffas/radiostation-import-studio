@@ -8,13 +8,11 @@ import WaveSurfer from './vendor/wavesurfer.esm.js'
 import RegionsPlugin from './vendor/regions.esm.js'
 import aubioFactory from './vendor/aubio.esm.js'
 import { keyFromChroma } from './vendor/key-detect.js'
-import { integratedLufs, peakDbfs } from './loudness.js'
 
 const $app = document.getElementById('app')
 const $pairingIndicator = document.getElementById('pairing-indicator')
 const $fastRipToggle = document.getElementById('fast-rip-toggle')
 const $fastRipLabel = document.getElementById('fast-rip-label')
-const $normalizeToggle = document.getElementById('normalize-toggle')
 const $pageTitle = document.getElementById('page-title')
 
 // Titre/en-tête dynamiques selon le mode choisi — l'app n'est plus limitée au CD depuis
@@ -71,7 +69,7 @@ function destroyWavesurfer() {
 // longue, nécessite un sondage /rip/status en tâche de fond), chaque appel /files/* est
 // attendu et répond directement — pas de machine à états côté serveur à interroger.
 let filesStep = 'select' // 'select' | 'editing' | 'sending'
-let filesItems = [] // [{id, name, title, artist, album, year, durationSeconds, cueInSeconds, cueOutSeconds, bpm, key, loudnessLufs, energy, startType, endType, analyzing, sendStatus, sendError, backendFileId}]
+let filesItems = [] // [{id, name, title, artist, album, year, durationSeconds, cueInSeconds, cueOutSeconds, bpm, key, loudness, energy, startType, endType, analyzing, sendStatus, sendError, backendFileId}]
 let filesEditingIndex = 0
 let filesFinishing = false
 let aubioModule = null // chargé paresseusement (une seule fois, coût wasm non négligeable)
@@ -175,10 +173,6 @@ async function init() {
   }
   updatePairingIndicator()
   $fastRipToggle.checked = !!settings.fast_rip_enabled
-  // Actif par défaut (undefined → true) — cohérent avec le réglage équivalent côté site
-  // (`audio.normalize_on_import`, défaut true) et avec le fallback DEFAULT_SETTINGS du main
-  // process pour les installs déjà existantes sans cette clé.
-  $normalizeToggle.checked = settings.normalize_on_import_enabled !== false
   if (!settings.server_url || !settings.device_token) {
     stopPolling()
     localView = 'not-paired'
@@ -247,20 +241,6 @@ $fastRipToggle.onchange = async () => {
   }
 }
 
-$normalizeToggle.onchange = async () => {
-  const enabled = $normalizeToggle.checked
-  try {
-    settings = await api('/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ normalize_on_import_enabled: enabled }),
-    })
-  } catch (e) {
-    $normalizeToggle.checked = !enabled // revert
-    notify("Impossible de sauvegarder le réglage : " + e.message)
-  }
-}
-
 async function tick() {
   try {
     cdStatus = await api('/status')
@@ -294,7 +274,7 @@ function render() {
     if (localView === 'toc-error') return renderTocError()
     return renderIdle()
   }
-  if (['detecting', 'ripping', 'normalizing'].includes(status)) return renderProgress(status)
+  if (['detecting', 'ripping', 'measuring'].includes(status)) return renderProgress(status)
   if (status === 'trimming') return renderTrimming()
   if (status === 'uploading') return renderProgress(status)
   if (status === 'done') return renderFinalize()
@@ -464,7 +444,7 @@ function renderProgress(status) {
   const labels = {
     detecting: 'Lecture de la table des matières…',
     ripping: `Rip piste ${currentRipState.currentTrack}/${currentRipState.totalTracks}`,
-    normalizing: `Normalisation piste ${currentRipState.currentTrack}/${currentRipState.totalTracks}…`,
+    measuring: `Mesure du niveau, piste ${currentRipState.currentTrack}/${currentRipState.totalTracks}…`,
     uploading: 'Envoi des fichiers vers RadioStation…',
   }
   $app.innerHTML = `
@@ -576,7 +556,7 @@ function renderTrimming() {
 
   // Flux CD = toujours un titre musical (cf. mémoire import_multitype_feature : le flux CD
   // reste titre musical exclusif) → isTrack toujours true, INTRO/Jingle intérieur toujours visibles.
-  editorContext = { flow: 'cd', trackNumber: track.trackNumber, isTrack: true, initialVocalZones: track.vocalZones || null, initialLoudnessLufs: track.loudnessLufs ?? null }
+  editorContext = { flow: 'cd', trackNumber: track.trackNumber, isTrack: true, initialVocalZones: track.vocalZones || null, initialLoudness: track.loudness }
   // Retour arrière (bouton Précédent) sur une piste déjà validée une fois : restaure les
   // cue points/zone jingle confirmés au lieu de rouvrir à l'état par défaut (signalé :
   // "on ne peut pas revenir en arrière"). Rien de stocké pour un "Passer" (localCuePoints
@@ -676,13 +656,6 @@ function setupTrimWaveform(previewUrl, onReady) {
     disableDragSel: null,
     volumeDb: 0, fadeInMs: 0, fadeInCurve: 'tri', fadeOutMs: 0, fadeOutCurve: 'tri',
     volumePoints: [], // [{timeMs, db}] — courbe d'automation (timeline waveform)
-    // Texte "Mesuré : X LUFS · Gain : Y dB" — pré-rempli avec la mesure DB (normalisation
-    // auto à l'import) SANS toucher volumeDb (reste à 0, la courbe ne bouge pas), affiché
-    // dès l'entrée dans l'outil sans attendre un clic sur Normaliser (bug signalé : "je dois
-    // cliquer sur le bouton pour le faire apparaître, et modifier la courbe").
-    normalizeFeedback: editorContext?.initialLoudnessLufs != null
-      ? `Mesuré : ${editorContext.initialLoudnessLufs.toFixed(1)} LUFS · Gain : +0.0 dB`
-      : '',
   }
 
   // Régions créées à la souris en mode montage (enableDragSelection) : adoptées comme
@@ -1102,7 +1075,6 @@ function resetCurrentMode() {
     trimMarkers.volumeDb = 0; trimMarkers.fadeInMs = 0; trimMarkers.fadeOutMs = 0
     trimMarkers.fadeInCurve = 'tri'; trimMarkers.fadeOutCurve = 'tri'
     trimMarkers.volumePoints = []
-    trimMarkers.normalizeFeedback = ''
     renderVolumeCurve()
     updateVolumeOverlayVisibility()
     renderFadeOverlay()
@@ -1291,19 +1263,17 @@ function renderModePanel() {
       le zoom est verrouillé dans ce mode. Le volume s'entend à la lecture (aperçu limité
       aux baisses) ; les fondus ne sont pas prévisualisés.
     </p>
+    <p class="hint" id="loudness-info">Niveau du fichier d'origine : ${formatLoudness(editorContext?.initialLoudness)}.
+      Inutile de le corriger : RadioStation règle le niveau à la diffusion, sans modifier le fichier.</p>
     <div class="panel-row">
       <span class="panel-info">Courbe : <strong>${nPoints}</strong> point(s)</span>
       <button class="btn-ctrl" id="btn-vol-clear" ${nPoints ? '' : 'disabled'}>Effacer la courbe</button>
     </div>
     <div class="panel-row volume-row">
-      <button class="btn-ctrl" id="btn-normalize" title="Mesure la loudness intégrée (LUFS) et calcule le gain pour atteindre ${NORMALIZE_TARGET_LUFS} LUFS, plafonné pour ne jamais écrêter">
-        🎚️ Normaliser (${NORMALIZE_TARGET_LUFS} LUFS)
-      </button>
       <label class="panel-field">Volume
         <input type="range" id="vol-slider" min="-24" max="24" step="0.5" value="${trimMarkers.volumeDb}">
         <strong id="vol-value">${volLabel(trimMarkers.volumeDb)}</strong>
       </label>
-      <span class="panel-info" id="normalize-feedback">${trimMarkers.normalizeFeedback || ''}</span>
       <label class="panel-field">Fondu d'entrée
         <input type="number" id="fade-in-s" min="0" max="30" step="0.1" value="${(trimMarkers.fadeInMs / 1000).toFixed(1)}"> s
         <select id="fade-in-curve">${curveOptions(trimMarkers.fadeInCurve)}</select>
@@ -1319,49 +1289,6 @@ function renderModePanel() {
     document.getElementById('vol-value').textContent = volLabel(trimMarkers.volumeDb)
     // Aperçu à la lecture : le volume d'un élément média est plafonné à 1, seule une
     // baisse est donc réellement audible ici — le gain positif ne s'applique qu'au rendu.
-    updatePreviewVolume(wavesurfer?.getCurrentTime() || 0)
-    applyVolumeWaveformScale()
-  }
-  const $normalize = document.getElementById('btn-normalize')
-  if ($normalize) $normalize.onclick = () => {
-    // volOriginalBuffer (PAS wavesurfer.getDecodedData()) : entrer en mode volume a déjà
-    // appelé applyVolumeWaveformScale()/forceWaveformRedraw(), qui REMPLACE le buffer
-    // interne de wavesurfer par l'enveloppe basse résolution du redessin (basePeaks) —
-    // getDecodedData() ne renverrait donc plus le vrai PCM à cet instant (même piège que
-    // le site, découvert en testant ce bouton : cf. getRealDecodedBuffer côté site).
-    const buf = volOriginalBuffer || wavesurfer?.getDecodedData()
-    if (!buf) return
-    const lufs = integratedLufs(buf)
-    const peak = peakDbfs(buf)
-    if (lufs === null) return // silence / trop court pour un bloc gated — rien à mesurer
-    const rawGain = NORMALIZE_TARGET_LUFS - lufs
-    const capGain = -1.0 - peak // jamais peak+gain > -1 dBFS
-    const capped = rawGain > capGain
-    const clamped = Math.max(-24, Math.min(24, capped ? capGain : rawGain))
-    // Si le backend a déjà mesuré ce fichier (import, ffmpeg ebur128 — LE MÊME moteur que
-    // le rendu final) et l'estime déjà à la cible, on fait confiance à CETTE mesure plutôt
-    // qu'à la remesure client (BS.1770 JS) : signalé 19 juil 2026, un écart réel de 0.7 dB
-    // entre les 2 moteurs (au-dessus du seuil de skip 0.5 dB, cf. mémoire
-    // normalize_editors_lufs_feature "Bug 3" — déjà observé à 0.7 LU sur bruit rose en test,
-    // maintenant confirmé sur un titre réel) réappliquait un gain sur un fichier déjà
-    // correct. La mesure serveur, faite au moment du rendu réel, est plus fiable que la
-    // remesure client pour DÉCIDER du skip — reste utilisée seulement en dernier recours si
-    // aucune mesure serveur n'est connue pour ce titre.
-    const backendAlreadyOk = editorContext?.initialLoudnessLufs != null
-      && Math.abs(editorContext.initialLoudnessLufs - NORMALIZE_TARGET_LUFS) < NORMALIZE_SKIP_THRESHOLD_DB
-    const skip = backendAlreadyOk || Math.abs(clamped) < NORMALIZE_SKIP_THRESHOLD_DB
-    trimMarkers.volumeDb = skip ? 0 : Math.round(clamped * 10) / 10
-    // Affiche la mesure serveur (fiable) plutôt que la remesure client quand elle a motivé
-    // le skip — sinon "Mesuré : -14.7 LUFS · Gain : +0.0 dB" reste confus (pourquoi 0 gain
-    // sur -14.7 ?) alors que le fichier réel est bien à -14.0 LUFS.
-    const displayedLufs = backendAlreadyOk ? editorContext.initialLoudnessLufs : lufs
-    trimMarkers.normalizeFeedback =
-      `Mesuré : ${displayedLufs.toFixed(1)} LUFS · Gain : ${trimMarkers.volumeDb >= 0 ? '+' : ''}${trimMarkers.volumeDb.toFixed(1)} dB` +
-      (capped && !skip ? ' (limité par la crête)' : '')
-    $vol.value = trimMarkers.volumeDb
-    document.getElementById('vol-value').textContent = volLabel(trimMarkers.volumeDb)
-    const $feedback = document.getElementById('normalize-feedback')
-    if ($feedback) $feedback.textContent = trimMarkers.normalizeFeedback
     updatePreviewVolume(wavesurfer?.getCurrentTime() || 0)
     applyVolumeWaveformScale()
   }
@@ -1466,14 +1393,17 @@ function regionTag(text, color) {
 // remappés (toFinal) au moment de l'envoi comme les cue points. ⚠️ La courbe est mappée
 // sur la largeur visible : alignée uniquement à zoom ×1 → zoom verrouillé en mode volume.
 
-// Cible du bouton Normaliser — alignée sur radio.liq (normalize(target=-14.)) et le setting
-// site `audio.normalize_target_lufs`. Constante locale (pas d'accès aux settings du site
-// garanti avant appairage) — cf. PLAN-NORMALIZE-EDITEURS.md.
-const NORMALIZE_TARGET_LUFS = -14
-// Sous ce seuil, clickNormalize n'applique pas de gain (courbe inchangée) — même valeur
-// que le skip d'idempotence de main.js::performAutoNormalize et du backend
-// audio_normalize.py, pour un comportement cohérent sur un fichier déjà normalisé.
-const NORMALIZE_SKIP_THRESHOLD_DB = 0.5
+// Mesure faite par main.js::measureLoudness ({loudness_lufs, true_peak_dbtp}), jamais appliquée ici.
+function formatLoudness(l) {
+  if (l?.loudness_lufs == null) return 'non mesuré'
+  const peak = l.true_peak_dbtp != null ? ` · crête ${l.true_peak_dbtp.toFixed(1)} dBTP` : ''
+  return `${l.loudness_lufs.toFixed(1)} LUFS${peak}`
+}
+
+// Champs de mesure des routes d'import (les serveurs qui ne les connaissent pas les ignorent).
+function loudnessImportFields(l) {
+  return { loudness_lufs: l?.loudness_lufs ?? undefined, true_peak_dbtp: l?.true_peak_dbtp ?? undefined }
+}
 
 const VOL_DB_MAX = 12
 const VOL_DB_MIN = -60
@@ -1481,7 +1411,7 @@ const VOL_DB_RANGE = VOL_DB_MAX - VOL_DB_MIN
 const VOL_GRIDLINES = [-48, -24, -12, 0, 6]
 
 let volOverlay = null // { host, svg, clearBtn } — recréé à chaque nouvelle piste
-// Bouton Normaliser (échelle réelle de la waveform en mode volume) : basePeaks = downsample
+// Échelle réelle de la waveform en mode volume : basePeaks = downsample
 // abs-max du buffer RÉELLEMENT décodé (échelle absolue, pas normalisée) ; originalBuffer
 // capturé une seule fois pour restaurer l'affichage historique (normalize:true) en sortant
 // du mode volume — cf. parité site (CuePointsEditor.vue), mêmes pièges wavesurfer.js 7.12.1.
@@ -2172,6 +2102,7 @@ async function advanceTrimming(data) {
       notify('Impossible de couper la piste : ' + e.message)
       return
     }
+    track.loudness = null // fichier modifié : remesuré par main.js avant l'envoi
   }
   if (data) {
     localCuePoints[trimIndex] = {
@@ -2273,6 +2204,7 @@ async function sendTrack(i) {
         intro_seconds: cue.introSeconds || undefined,
         cue_out_seconds: cue.cueOutSeconds,
         ...overlayImportFields(cue.overlay),
+        ...loudnessImportFields(currentRipState.filesLoudness?.[i]),
       }),
     })
     r.status = 'done'
@@ -2456,7 +2388,7 @@ async function uploadSelectedFiles(fileList) {
         editedOnce: false, // true après un premier "Valider et continuer" (pas "Passer") — cf. bouton Précédent
         bpm: null,
         key: null,
-        loudnessLufs: up.loudness_lufs ?? null, // mesure post-gain si normalisation auto active
+        loudness: { loudness_lufs: up.loudness_lufs, true_peak_dbtp: up.true_peak_dbtp },
         energy: null,
         startType: null,
         endType: null,
@@ -2527,7 +2459,7 @@ function renderFilesTrimming() {
       </div>
     </div>`
 
-  editorContext = { flow: 'files', fileId: item.id, isTrack, initialVocalZones: null, initialLoudnessLufs: item.loudnessLufs ?? null }
+  editorContext = { flow: 'files', fileId: item.id, isTrack, initialVocalZones: null, initialLoudness: item.loudness }
   setupTrimWaveform(`/files/preview/${item.id}`, () => {
     // Retour arrière (bouton Précédent) sur un fichier déjà validé une fois : restaure les
     // cue points/zone jingle confirmés au lieu de rouvrir à l'état par défaut (signalé :
@@ -2668,12 +2600,13 @@ async function advanceFilesTrimming(data) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ file_id: item.id, cue_in_seconds: item.cueInSeconds }),
     })
-    item.loudnessLufs = loud.loudness_lufs
+    item.loudness = { loudness_lufs: loud.loudness_lufs, true_peak_dbtp: loud.true_peak_dbtp }
     item.energy = loud.energy
     item.startType = loud.start_type
     item.endType = loud.end_type
   } catch (e) {
     console.warn('[analyze-loudness]', e.message)
+    if (data?.hasEdit) item.loudness = null // l'ancienne mesure ne vaut plus pour ce fichier
   }
 
   const isLast = filesEditingIndex >= filesItems.length - 1
@@ -2751,7 +2684,7 @@ function renderFilesSend() {
           <label>Album <input type="text" data-idx="${i}" class="fmeta-album" value="${escapeHtml(it.album)}" ${it.sendStatus === 'done' ? 'disabled' : ''}></label>
           <label>Année <input type="text" data-idx="${i}" class="fmeta-year" value="${escapeHtml(String(it.year || ''))}" ${it.sendStatus === 'done' ? 'disabled' : ''}></label>` : ''}
         </div>
-        <p class="hint">BPM : ${it.bpm ?? '—'} · Tonalité : ${it.key || '—'} · Loudness : ${it.loudnessLufs != null ? it.loudnessLufs + ' LUFS' : '—'}</p>
+        <p class="hint">BPM : ${it.bpm ?? '—'} · Tonalité : ${it.key || '—'} · Loudness : ${formatLoudness(it.loudness)}</p>
         ${it.sendStatus === 'done' ? '<div class="success-box">Envoyé vers RadioStation.</div>' :
           `<button class="btn btn-send-file" data-idx="${i}" ${(it.sendStatus === 'sending' || !it.backendFileId) ? 'disabled' : ''}>${it.sendStatus === 'sending' ? 'Envoi…' : 'Envoyer ce fichier'}</button>`}
       </div>
@@ -2797,7 +2730,7 @@ async function sendFileItem(i) {
       await api('/import-jingle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file_id: it.backendFileId, name: it.title || it.name }),
+        body: JSON.stringify({ file_id: it.backendFileId, name: it.title || it.name, ...loudnessImportFields(it.loudness) }),
       })
     } else if (type === 'spot') {
       await api('/import-spot', {
@@ -2808,13 +2741,14 @@ async function sendFileItem(i) {
           campaign_id: it.campaignId,
           name: it.title || it.name,
           category_id: it.categoryId || undefined,
+          ...loudnessImportFields(it.loudness),
         }),
       })
     } else if (type === 'promo') {
       await api('/import-promo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file_id: it.backendFileId, campaign_id: it.campaignId, name: it.title || it.name }),
+        body: JSON.stringify({ file_id: it.backendFileId, campaign_id: it.campaignId, name: it.title || it.name, ...loudnessImportFields(it.loudness) }),
       })
     } else {
       await api('/import', {
@@ -2832,7 +2766,7 @@ async function sendFileItem(i) {
           ...overlayImportFields(it.overlay),
           bpm: it.bpm ?? undefined,
           key: it.key ?? undefined,
-          loudness_lufs: it.loudnessLufs ?? undefined,
+          ...loudnessImportFields(it.loudness),
           energy: it.energy ?? undefined,
           start_type: it.startType ?? undefined,
           end_type: it.endType ?? undefined,

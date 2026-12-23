@@ -40,11 +40,12 @@ Réglages : `~/.radiostation-import-studio/settings.json` (contient le jeton d'a
   durée vient de `probeAudio()` (ffmpeg).
 - Le ffmpeg livré est en version 6.0 : ses sorties diffèrent parfois du ffmpeg système (deux
   résumés `ebur128`). Tester avec le binaire de `node_modules/ffmpeg-static`.
-- `loudnorm linear=true` repasse seul en compression dynamique (sortie 192 kHz) si la crête ou la
-  dynamique dépasse la cible : passer par `linearLoudnormTargets()`.
+- **Ne jamais normaliser** : l'app mesure (`measureLoudness()`) et envoie `loudness_lufs` +
+  `true_peak_dbtp` ; RadioStation applique le gain à la diffusion (`docs/PLAN-GAIN-PAR-TITRE.md`
+  du serveur). Un fichier modifié dans l'éditeur est remesuré avant l'envoi.
 - WKWebView n'affiche ni `alert()` ni sélecteur de fichiers sans méthode dédiée du
   `WKUIDelegate`. Dans l'interface, utiliser `notify()`.
-- État du rip : `idle → detecting → ripping → normalizing → trimming → uploading → done | error` ;
+- État du rip : `idle → detecting → ripping → measuring → trimming → uploading → done | error` ;
   seul `POST /rip/reset` ramène à `idle`.
 
 ## Tests
