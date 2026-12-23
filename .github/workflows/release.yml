@@ -17,7 +17,7 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
 
       - name: Importer le certificat dans le keychain
@@ -67,12 +67,12 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
 
       - uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       - name: Installer NSIS (makensis)
         run: choco install nsis -y --no-progress
@@ -94,7 +94,7 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
 
       - name: Build Linux natif (.AppImage)
@@ -132,8 +132,8 @@ jobs:
             - **Linux** : `.AppImage` — `chmod +x` puis exécuter
 
             ### Prérequis
-            - macOS / Windows : aucun (ffmpeg inclus)
-            - Linux : `sudo apt install ffmpeg cdparanoia` (ou via le script `start.sh`)
+            - macOS 13.5 ou plus récent, Windows 10/11 : rien à installer (ffmpeg inclus)
+            - Linux : `sudo apt install cdparanoia` pour lire les CD (ffmpeg inclus)
           files: |
             artifacts/mac-dmg/*.dmg
             artifacts/win-exe/*.exe

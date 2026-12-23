@@ -6,10 +6,7 @@ if ! command -v node &>/dev/null; then
     exit 1
 fi
 
-if ! command -v ffmpeg &>/dev/null; then
-    osascript -e 'display alert "ffmpeg manquant" message "Installez ffmpeg via : brew install ffmpeg"'
-    exit 1
-fi
+[ -d node_modules ] || npm ci --omit=dev || exit 1
 
 echo "RadioStation Import Studio — démarrage..."
 node main.js

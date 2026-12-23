@@ -14,7 +14,9 @@ src = src.replace("server.listen(PORT, '127.0.0.1'", "if (process.env.RS_TEST_LI
 src += `\nmodule.exports = { parseToc, computeMbDiscId, isVersionNewer, parseFilenameTitleArtist,
   _parseAstats, _computeVocalZones, isAllowedOrigin, parseMultipart, trimWavFile, msfToLba,
   detectEnergyFromMean, probeLocalDurationSeconds, normalizeEditPayload, buildEditFilter,
-  editNeedsFullPass, applyAudioEdit, buildVolumeExpr };\n`;
+  editNeedsFullPass, applyAudioEdit, buildVolumeExpr, parseSilenceCue,
+  parseWindowsCdDrive, parseMbRelease, linearLoudnormTargets, performAutoNormalize, probeAudio,
+  buildMultipart, isLocalHost, ripTrackDd };\n`;
 fs.writeFileSync(OUT, src);
 
 const M = require(OUT);
@@ -297,6 +299,60 @@ TOTAL   46442 [10:19.17]    (audio only)
   });
   const dur3 = await M.probeLocalDurationSeconds(tmpWav3);
   check('applyAudioEdit: coupe interne 2s sur 10s = 8s', dur3 !== null && Math.abs(dur3 - 8.0) < 0.1, String(dur3));
+
+  // ══ Non-régression (déc. 2026) ══
+  // ---- silences : seuls ceux des bords comptent ----
+  const sil = (dur, ...ev) => M.parseSilenceCue(`  Duration: 00:00:${dur}, x\n` + ev.map(([k, t]) => `[silencedetect] silence_${k}: ${t}`).join('\n'));
+  let c = sil('22.00', ['start', 10], ['end', 12]);
+  check('silence au milieu → ni intro ni outro', c.intro_seconds === 0 && c.outro_seconds === 0, JSON.stringify(c));
+  c = sil('22.00', ['start', 0], ['end', 2], ['start', 10], ['end', 12], ['start', 20.5], ['end', 22]);
+  check('silences aux bords + milieu', c.intro_seconds === 2 && c.outro_seconds === 1.5, JSON.stringify(c));
+  c = sil('22.00', ['start', 0], ['end', 22]);
+  check('fichier entièrement silencieux → 0/0', c.intro_seconds === 0 && c.outro_seconds === 0, JSON.stringify(c));
+
+  // ---- TOC / lecteur Windows ----
+  check('parseToc: leadout si la piste 1 ne démarre pas à 0',
+    M.parseToc('  1.    100 [00:01.25]       32 [00:00.32]    no   no  2\nTOTAL   100 [00:01.25]').leadout === 132);
+  check('lecteur Windows: E:', M.parseWindowsCdDrive('\r\nE:\r\n') === 'E:');
+  check('lecteur Windows: aucun', M.parseWindowsCdDrive('') === null);
+
+  // ---- MusicBrainz : coffret + artistes par piste ----
+  const cr = (...n) => n.map(([name, joinphrase = '']) => ({ name, joinphrase }));
+  const mb = M.parseMbRelease({ releases: [{ title: 'Coffret', date: '1982-05', 'artist-credit': cr(['Various Artists']), media: [
+    { discs: [{ id: 'CD1' }], tracks: [{ title: 'Mauvais disque' }] },
+    { discs: [{ id: 'CD2' }], tracks: [{ title: 'Under Pressure', recording: { title: 'Under Pressure', isrcs: ['GB1'], 'artist-credit': cr(['Queen', ' & '], ['David Bowie']) } }] },
+  ] }] }, 'CD2');
+  check('MusicBrainz: bon disque du coffret', mb.tracks[0].title === 'Under Pressure', JSON.stringify(mb));
+  check('MusicBrainz: artiste de la piste, pas de la compilation', mb.tracks[0].artist === 'Queen & David Bowie', mb.tracks[0].artist);
+  check('MusicBrainz: année + isrc', mb.year === 1982 && mb.tracks[0].isrc === 'GB1');
+  check('MusicBrainz: aucune release → null', M.parseMbRelease({ releases: [] }, 'x') === null);
+
+  // ---- normalisation : toujours un gain constant, à la fréquence d'origine ----
+  const peaky = path.join(__dirname, '.tmp', 'peaky-copy.wav');
+  fs.copyFileSync(path.join(FIX, 'peaky.wav'), peaky);
+  await M.performAutoNormalize(peaky);
+  const pi = await M.probeAudio(peaky);
+  check('normalisation: reste en 44,1 kHz (pas 192)', pi.sampleRate === 44100, JSON.stringify(pi));
+  const lt = M.linearLoudnormTargets({ input_i: '-25', input_tp: '-3', input_lra: '16.2' });
+  check('normalisation: gain plafonné par la crête, LRA élargi', Math.abs(lt.targetI + 23.05) < 0.001 && lt.targetLra >= 16.2, JSON.stringify(lt));
+  check('normalisation: titre fort → gain plein', M.linearLoudnormTargets({ input_i: '-8', input_tp: '0.5', input_lra: '5' }).targetI === -14);
+
+  // ---- multipart : taille annoncée exacte, guillemets échappés ----
+  const mpart = M.buildMultipart([{ name: '"Heroes".wav', filePath: peaky }], '[]');
+  const mpChunks = [];
+  for await (const x of mpart.stream()) mpChunks.push(x);
+  const mpBuf = Buffer.concat(mpChunks);
+  check('multipart: Content-Length exact', mpBuf.length === mpart.length, `${mpBuf.length} vs ${mpart.length}`);
+  check('multipart: guillemets échappés', mpBuf.includes('filename="%22Heroes%22.wav"'));
+
+  // ---- lecture disque interrompue : rejetée, jamais acceptée tronquée ----
+  let ddErr = null;
+  await M.ripTrackDd('/inexistant/disque', 0, 10, path.join(__dirname, '.tmp', 'dd.wav')).catch(e => { ddErr = e; });
+  check('dd en échec → rip rejeté', !!ddErr, 'accepté');
+
+  // ---- Host ----
+  check('Host local accepté', ['127.0.0.1:19847', 'localhost:19847', '[::1]:19847'].every(M.isLocalHost));
+  check('Host étranger refusé', !M.isLocalHost('evil.example:19847') && !M.isLocalHost('127.0.0.1.evil.example') && !M.isLocalHost(undefined));
 
   console.log(`\nUNIT: ${pass} ok, ${fail} échec(s)`);
   if (failures.length) console.log('Échecs: ' + failures.join(' | '));

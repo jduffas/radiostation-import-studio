@@ -1,20 +1,18 @@
 'use strict';
 
 /**
- * RadioStation Import Studio — serveur HTTP local (port 19847)
+ * RadioStation Import Studio — serveur HTTP local (127.0.0.1:19847)
  *
- * Fonctionne de deux façons :
- *   - `node main.js`          → standalone, utilise ffmpeg du système
- *   - Lancé par Electron      → utilise ffmpeg bundlé (ffmpeg-static)
+ * Lancé par les coquilles natives (Swift / C# / Python) ou à la main : `node main.js`.
  *
- * Dépendances système (mode standalone uniquement) :
- *   ffmpeg + ffprobe   → détection pistes & rip (toutes plateformes)
- *   cdparanoia         → rip haute qualité sur Linux (optionnel)
+ * Lecture CD : macOS → volume monté + afconvert, sinon dd ; Windows → CdReaderWin (IOCTL) ;
+ * Linux → cdparanoia (paquet système requis). Traitement audio : ffmpeg (bundlé, sinon système).
  */
 
 const http = require('node:http');
 const https = require('node:https');
 const { exec, execSync, spawn, execFile } = require('node:child_process');
+const { pipeline } = require('node:stream/promises');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -32,66 +30,57 @@ const APP_VERSION = (() => {
 })();
 
 // ============================================================
-// Résolution des chemins ffmpeg/ffprobe
-// Priorité : ffmpeg-static (bundlé Electron) > système
+// Résolution du chemin ffmpeg : ffmpeg-static (bundlé) > système
 // ============================================================
-
-/**
- * Dans une app Electron packagée, les binaires natifs sont dans app.asar.unpacked/.
- * On corrige le chemin retourné par ffmpeg-static qui pointe vers app.asar/.
- */
-function fixAsarPath(p) {
-  if (!p) return p;
-  return p.replace(
-    /app\.asar([/\\])/,
-    'app.asar.unpacked$1'
-  );
-}
+// Pas de ffprobe : le paquet ffprobe-static livre un binaire x86_64 dans son dossier
+// darwin/arm64 (« bad CPU type » sur Apple Silicon sans Rosetta) et rien pour linux/arm64.
+// La seule donnée dont on a besoin (la durée) est donnée par ffmpeg lui-même.
 
 let FFMPEG = 'ffmpeg';
-let FFPROBE = 'ffprobe';
 let BUNDLED_FFMPEG = false;
 
 try {
-  const raw = require('ffmpeg-static');
-  FFMPEG = fixAsarPath(raw) || 'ffmpeg';
-  BUNDLED_FFMPEG = FFMPEG !== 'ffmpeg';
+  const bundled = require('ffmpeg-static');
+  if (bundled && fs.existsSync(bundled)) {
+    FFMPEG = bundled;
+    BUNDLED_FFMPEG = true;
+  }
 } catch { /* utilise ffmpeg système */ }
-
-try {
-  const raw = require('ffprobe-static').path;
-  const resolved = fixAsarPath(raw);
-  // Bug réel trouvé (Phase 4, testé sur Pi arm64) : `ffprobe-static` renvoie un chemin
-  // `path` calculé depuis platform/arch SANS vérifier que le binaire existe réellement —
-  // le paquet ne fournit aucun binaire `linux/arm64` (contrairement à `ffmpeg-static`), le
-  // chemin retourné pointe donc vers un fichier absent. Le `catch` ci-dessus ne l'attrape
-  // jamais (require() ne lève pas), donc AUCUN fallback système ne se déclenchait en
-  // pratique malgré le commentaire historique du plan — toute fonction utilisant FFPROBE
-  // échouait silencieusement (ENOENT capté par les `.on('error', () => resolve(null))`
-  // disséminés). Fix : vérifier l'existence avant d'adopter le chemin bundlé.
-  FFPROBE = (resolved && fs.existsSync(resolved)) ? resolved : 'ffprobe';
-} catch { /* utilise ffprobe système */ }
 
 // ============================================================
 // État du rip en cours
 // ============================================================
 
-let ripState = {
-  status: 'idle', // idle | detecting | ripping | normalizing | trimming | uploading | done | error
-  totalTracks: 0,
-  currentTrack: 0,
-  progress: 0,
-  fileIds: [],
-  filesMetadata: [],
-  mbMetadata: null,
-  error: null,
-  pendingFiles: undefined, // rempli pendant 'trimming' — cf. _pendingRip
-};
+// status : idle | detecting | ripping | normalizing | trimming | uploading | done | error
+// canRetryUpload : en 'error', true si les pistes rippées sont encore là (échec d'envoi)
+function initialRipState(status = 'idle') {
+  return {
+    status,
+    totalTracks: 0,
+    currentTrack: 0,
+    progress: 0,
+    fileIds: [],
+    filesMetadata: [],
+    mbMetadata: null,
+    error: null,
+    canRetryUpload: false,
+    pendingFiles: undefined, // rempli pendant 'trimming' — cf. _pendingRip
+  };
+}
+
+let ripState = initialRipState();
 
 // Fichiers rippés en attente de coupe/upload (statut 'trimming') — vidé par finishRip()
 // (POST /rip/confirm) ou en cas d'erreur. Séparé de ripState pour ne pas exposer filePath/meta
 // complets côté HTTP (ripState.pendingFiles n'expose que name/trackNumber/title/vocalZones).
 let _pendingRip = null;
+
+function discardPendingRip() {
+  for (const fpath of _pendingRip?.rippedPaths || []) {
+    try { fs.unlinkSync(fpath); } catch { /* déjà supprimé */ }
+  }
+  _pendingRip = null;
+}
 
 function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
@@ -134,7 +123,11 @@ function saveSettings(updates) {
   const merged = { ...current, ...updates };
   try {
     fs.mkdirSync(SETTINGS_DIR, { recursive: true });
-    fs.writeFileSync(SETTINGS_PATH, JSON.stringify(merged, null, 2));
+    // Contient le jeton d'appareil → lisible par l'utilisateur seul. Écriture atomique : un
+    // arrêt en pleine écriture laissait un JSON tronqué, donc un appairage perdu.
+    const tmp = `${SETTINGS_PATH}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(merged, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, SETTINGS_PATH);
   } catch (e) {
     console.error('[settings] Erreur écriture:', e.message);
   }
@@ -217,8 +210,8 @@ async function _analyzeVocalZonesFast(wavPath, durationMs) {
       try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
     };
 
-    // Copie du modèle dans le répertoire de travail (readFileSync traverse l'asar
-    // d'Electron, contrairement à un accès direct par un binaire externe).
+    // Copie du modèle dans le répertoire de travail (chemin relatif dans le
+    // filtergraph, cf. ci-dessus).
     let hasModel = false;
     try {
       fs.writeFileSync(path.join(workDir, 'v.rnnn'), fs.readFileSync(VOCAL_MODEL_SRC));
@@ -463,27 +456,33 @@ function _computeVocalZones(lowOutput, highOutput, vocOutput, totalDurationMs) {
 // Détection du périphérique CD
 // ============================================================
 
+// `wmic` n'est plus installé par défaut depuis Windows 11 24H2 : sans remplacement, la détection
+// retombait toujours sur D:, donc « aucun CD » dès que le lecteur portait une autre lettre.
+// Résultat mis en cache (PowerShell met ~1 s à démarrer, /status est sondé en boucle).
+let _winDriveCache = { ts: 0, drive: null };
+
+function parseWindowsCdDrive(out) {
+  const m = /^\s*([A-Z]:)/im.exec(out || '');
+  return m ? m[1].toUpperCase() : null;
+}
+
 function detectWindowsCdDrive() {
+  if (Date.now() - _winDriveCache.ts < 60000) return _winDriveCache.drive || 'D:';
+  let drive = null;
   try {
-    const out = execSync(
-      'wmic logicaldisk where drivetype=5 get deviceid /value',
-      { timeout: 5000, encoding: 'utf8' }
-    );
-    const match = out.match(/DeviceID=([A-Z]:)/i);
-    if (match) return match[1];
-  } catch { /* ignore */ }
-  return 'D:';
+    drive = parseWindowsCdDrive(execSync(
+      'powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_LogicalDisk -Filter \'DriveType=5\' | ForEach-Object { $_.DeviceID }"',
+      { timeout: 10000, encoding: 'utf8', windowsHide: true }
+    ));
+  } catch { /* PowerShell indisponible → D: */ }
+  _winDriveCache = { ts: Date.now(), drive };
+  return drive || 'D:';
 }
 
 function getCdDevice() {
   if (process.env.CD_DEVICE) return process.env.CD_DEVICE;
   if (PLATFORM === 'win32') return detectWindowsCdDrive();
   return '';
-}
-
-function cdInputArg(trackNum) {
-  const device = getCdDevice();
-  return device ? `cdda://${trackNum}?device=${device}` : `cdda://${trackNum}`;
 }
 
 // ============================================================
@@ -524,7 +523,7 @@ function getTocWin32() {
 function ripTrackWin32(trackNum, outPath) {
   return new Promise((resolve, reject) => {
     const drive = getCdDevice() || 'D:';
-    execFile(CD_READER_WIN, ['--cd-rip', drive, String(trackNum), outPath], { timeout: 120000 },
+    execFile(CD_READER_WIN, ['--cd-rip', drive, String(trackNum), outPath], { timeout: 15 * 60000 }, // piste longue + lecteur lent
       (err, _stdout, stderr) => {
         if (err) return reject(new Error(`CdReaderWin (piste ${trackNum}) : ${(stderr || err.message).trim()}`));
         if (!fs.existsSync(outPath)) return reject(new Error(`CdReaderWin (piste ${trackNum}) : fichier de sortie manquant`));
@@ -570,7 +569,7 @@ function ripTrackAfconvert(trackFilePath, outPath) {
 }
 
 // ============================================================
-// Lecture TOC via cdparanoia (Linux sans Electron bundlé)
+// Lecture TOC via cdparanoia (Linux)
 // ============================================================
 
 function parseToc(output) {
@@ -582,13 +581,23 @@ function parseToc(output) {
     }
   }
   const tm = output.match(/TOTAL\s+(\d+)/);
-  return { tracks, leadout: tm ? parseInt(tm[1], 10) : 0 };
+  // TOTAL = somme des durées, donc relative au début de la 1re piste (pas toujours 0)
+  return { tracks, leadout: tm ? (tracks[0]?.offset || 0) + parseInt(tm[1], 10) : 0 };
+}
+
+const CDPARANOIA_MISSING = 'cdparanoia est requis pour lire les CD : sudo apt install cdparanoia';
+
+function cdparanoiaArgs(...args) {
+  const device = getCdDevice();
+  return device ? ['-d', device, ...args] : args;
 }
 
 function getTocCdparanoia() {
   return new Promise(resolve => {
-    exec('cdparanoia -Q 2>&1', { timeout: 15000 }, (_err, out) => {
-      resolve(parseToc(out || ''));
+    // La table des matières est écrite sur stderr
+    execFile('cdparanoia', cdparanoiaArgs('-Q'), { timeout: 15000 }, (err, stdout, stderr) => {
+      if (err?.code === 'ENOENT') return resolve({ tracks: [], leadout: 0, error: CDPARANOIA_MISSING });
+      resolve(parseToc(`${stdout || ''}\n${stderr || ''}`));
     });
   });
 }
@@ -666,13 +675,21 @@ function ripTrackDd(device, startSector, sectorCount, outPath) {
     // CDDA = PCM 16-bit little-endian (s16le), 44100Hz stéréo — s16be produit un bruit permanent
     const ff = spawn(FFMPEG, ['-y', '-f', 's16le', '-ar', '44100', '-ac', '2',
                                '-i', 'pipe:0', '-f', 'wav', outPath]);
+    // Sans ce handler, un ffmpeg qui s'arrête tôt (EPIPE) faisait tomber tout le serveur.
+    ff.stdin.on('error', () => { try { dd.kill(); } catch {} });
     dd.stdout.pipe(ff.stdin);
-    dd.on('error', err => { try { ff.stdin.destroy(); } catch {} reject(err); });
+    dd.on('error', err => { try { ff.kill(); } catch {} reject(err); });
     ff.on('error', err => { try { dd.kill(); } catch {} reject(err); });
     let ffStderr = '';
+    let ddStderr = '';
+    dd.stderr.on('data', d => { ddStderr += d; });
     ff.stderr.on('data', d => { ffStderr += d; });
-    ff.on('close', code => {
-      if (code === 0 && fs.existsSync(outPath)) resolve();
+    const ddDone = new Promise(r => dd.on('close', r));
+    ff.on('close', async code => {
+      // Une erreur de lecture disque donne un WAV valide mais tronqué : ne pas l'accepter.
+      const ddCode = await ddDone;
+      if (ddCode !== 0) reject(new Error(`lecture CD interrompue (dd ${ddCode}) : ${ddStderr.slice(-300)}`));
+      else if (code === 0 && fs.existsSync(outPath)) resolve();
       else reject(new Error(`dd|ffmpeg exit ${code}: ${ffStderr.slice(-300)}`));
     });
   });
@@ -696,45 +713,7 @@ function checkCdMacos() {
   });
 }
 
-// ============================================================
-// Lecture TOC via ffprobe (cross-platform, bundlé ou système)
-// ============================================================
-
-function probeTrackFfprobe(trackNum) {
-  return new Promise(resolve => {
-    const input = cdInputArg(trackNum);
-    exec(
-      `"${FFPROBE}" -v quiet -of json -show_entries format=duration -i "${input}"`,
-      { timeout: 20000 },
-      (err, stdout) => {
-        if (err) return resolve(null);
-        try {
-          const d = JSON.parse(stdout);
-          const dur = parseFloat(d.format?.duration);
-          resolve(isNaN(dur) || dur <= 0 ? null : dur);
-        } catch {
-          resolve(null);
-        }
-      }
-    );
-  });
-}
-
-async function getTocFfprobe() {
-  const tracks = [];
-  let cumulativeOffset = 0;
-
-  for (let i = 1; i <= 99; i++) {
-    const duration = await probeTrackFfprobe(i);
-    if (duration === null) break;
-    tracks.push({ number: i, offset: cumulativeOffset, durationSeconds: duration });
-    cumulativeOffset += Math.round(duration * 75);
-  }
-
-  return { tracks, leadout: cumulativeOffset };
-}
-
-// Ferme Music avant tout accès CD sur macOS — ffprobe cdda:// déclenche Music
+// Ferme Music avant tout accès CD sur macOS — sinon il garde la main sur le lecteur
 function quitMusicIfRunning() {
   if (PLATFORM !== 'darwin') return Promise.resolve();
   return new Promise(resolve => {
@@ -747,35 +726,22 @@ function quitMusicIfRunning() {
 }
 
 async function getToc() {
-  // cdparanoia sur Linux standalone (offsets exacts = meilleur disc ID)
-  if (PLATFORM === 'linux' && !BUNDLED_FFMPEG) {
-    const toc = await getTocCdparanoia();
-    if (toc.tracks.length > 0) return toc;
-  }
-
   if (PLATFORM === 'darwin') {
     // 1. drutil toc — offsets exacts pour le disc ID MusicBrainz
     const toc = await getTocDrutil();
     if (toc.tracks.length > 0) return toc;
 
-    // 2. Volume monté — compte les pistes depuis /Volumes (pas de cdda://)
+    // 2. Volume monté — compte les pistes depuis /Volumes
     const cd = findMacosCdVolume();
-    if (cd && cd.trackFiles.length > 0) {
+    if (cd) {
       // Offsets synthétiques (relatifs, comme cdparanoia) — disc ID approximatif
       const tracks = cd.trackFiles.map((_, i) => ({ number: i + 1, offset: i * 18000 }));
       return { tracks, leadout: tracks[tracks.length - 1].offset + 18000 };
     }
-
-    // Jamais de ffprobe sur darwin — cdda:// déclenche l'ouverture de Music
     return { tracks: [], leadout: 0 };
   }
-
-  // Windows — jamais de ffprobe non plus (cdda:// non supporté, cf. commentaire CD_READER_WIN)
-  if (PLATFORM === 'win32') {
-    return getTocWin32();
-  }
-
-  return getTocFfprobe();
+  if (PLATFORM === 'win32') return getTocWin32();
+  return getTocCdparanoia();
 }
 
 let _cdStatusCache = { ts: 0, data: null };
@@ -786,42 +752,13 @@ async function checkCd() {
   }
 
   let result;
-
-  if (PLATFORM === 'linux' && !BUNDLED_FFMPEG) {
-    const toc = await getTocCdparanoia();
-    if (toc.tracks.length > 0) {
-      result = { cdDetected: true, trackCount: toc.tracks.length };
-    }
-  }
-
-  if (!result && PLATFORM === 'darwin') {
+  if (PLATFORM === 'darwin') {
     result = await checkCdMacos();
+  } else {
+    const toc = await getToc();
+    result = { cdDetected: toc.tracks.length > 0, trackCount: toc.tracks.length };
+    if (toc.error) result.cdError = toc.error;
   }
-
-  if (!result && PLATFORM === 'win32') {
-    const toc = await getTocWin32();
-    result = toc.tracks.length > 0
-      ? { cdDetected: true, trackCount: toc.tracks.length }
-      : { cdDetected: false, trackCount: 0 };
-  }
-
-  // Sur darwin/win32 : ne pas utiliser ffprobe (cdda:// déclenche l'ouverture de Music sur mac,
-  // et n'est de toute façon supporté par aucun build ffmpeg-static, cf. CD_READER_WIN)
-  if (!result && PLATFORM !== 'darwin') {
-    const dur = await probeTrackFfprobe(1);
-    if (!dur) {
-      result = { cdDetected: false, trackCount: 0 };
-    } else {
-      let count = 1;
-      for (let i = 2; i <= 99; i++) {
-        if (await probeTrackFfprobe(i) === null) break;
-        count++;
-      }
-      result = { cdDetected: true, trackCount: count };
-    }
-  }
-
-  if (!result) result = { cdDetected: false, trackCount: 0 };
 
   _cdStatusCache = { ts: Date.now(), data: result };
   return result;
@@ -875,36 +812,51 @@ async function mbGet(apiPath) {
         'Accept': 'application/json',
       },
     };
-    https.get(opts, res => {
+    const req = https.get({ ...opts, timeout: 8000 }, res => {
+      res.setEncoding('utf8'); // sinon un accent à cheval sur deux paquets est corrompu
       let d = '';
       res.on('data', c => { d += c; });
       res.on('end', () => { try { resolve(JSON.parse(d)); } catch { resolve(null); } });
-    }).on('error', () => resolve(null));
+      res.on('error', () => resolve(null));
+    });
+    req.on('error', () => resolve(null));
+    // Hors ligne ou serveur muet : on importe sans métadonnées plutôt que de rester bloqué
+    req.on('timeout', () => req.destroy());
   });
+}
+
+// « Queen feat. David Bowie » : tous les artistes crédités, avec leurs mots de liaison
+function mbArtist(credit) {
+  return (credit || []).map(c => (c.name || c.artist?.name || '') + (c.joinphrase || '')).join('').trim();
+}
+
+function parseMbRelease(data, discId) {
+  const rel = data?.releases?.[0];
+  if (!rel) return null;
+  const media = rel.media || [];
+  // Coffret : prendre le disque réellement inséré, pas systématiquement le CD 1
+  const medium = media.find(m => (m.discs || []).some(d => d.id === discId)) || media[0];
+
+  const albumArtist = mbArtist(rel['artist-credit']);
+  const albumTitle = rel.title || '';
+  const year = parseInt((rel.date || '').substring(0, 4), 10) || null;
+  const tracks = (medium?.tracks || []).map((t, i) => ({
+    number: i + 1,
+    title: t.recording?.title || t.title || `Track ${i + 1}`,
+    artist: mbArtist(t['artist-credit']) || mbArtist(t.recording?.['artist-credit']) || albumArtist,
+    album: albumTitle,
+    year,
+    isrc: t.recording?.isrcs?.[0] || null,
+    mbid: t.recording?.id || null,
+  }));
+  return { albumArtist, albumTitle, year, tracks };
 }
 
 async function lookupMb(discId) {
   if (!discId) return null;
   try {
-    const data = await mbGet(`/discid/${discId}?inc=recordings+artists&fmt=json`);
-    if (!data || !data.releases?.length) return null;
-
-    const rel = data.releases[0];
-    const albumArtist = rel['artist-credit']?.[0]?.artist?.name || '';
-    const albumTitle = rel.title || '';
-    const year = rel.date ? parseInt(rel.date.substring(0, 4), 10) : null;
-
-    const tracks = (rel.media?.[0]?.tracks || []).map((t, i) => ({
-      number: i + 1,
-      title: t.recording?.title || t.title || `Track ${i + 1}`,
-      artist: t.recording?.['artist-credit']?.[0]?.artist?.name || albumArtist,
-      album: albumTitle,
-      year,
-      isrc: t.recording?.isrcs?.[0] || null,
-      mbid: t.recording?.id || null,
-    }));
-
-    return { albumArtist, albumTitle, year, tracks };
+    // artist-credits + isrcs : indispensables pour l'artiste de chaque piste (compilations)
+    return parseMbRelease(await mbGet(`/discid/${discId}?inc=recordings+artist-credits+isrcs&fmt=json`), discId);
   } catch {
     return null;
   }
@@ -992,29 +944,15 @@ function ripTrackCdparanoia(trackNum, outPath, fast = false) {
     // -Z : désactive toute la correction d'erreur/jitter (paranoia off) — lecture brute,
     // nettement plus rapide mais sans protection sur CD rayés/anciens. Réglage utilisateur
     // (settings.fast_rip_enabled), désactivé par défaut.
-    const args = fast ? ['-Z', String(trackNum), outPath] : [String(trackNum), outPath];
+    const args = cdparanoiaArgs(...(fast ? ['-Z'] : []), String(trackNum), outPath);
     const proc = spawn('cdparanoia', args);
     let stderr = '';
-    proc.stderr.on('data', d => { stderr += d; });
-    proc.on('error', reject);
+    // cdparanoia écrit sa progression en continu : ne garder que la fin
+    proc.stderr.on('data', d => { stderr = (stderr + d).slice(-2000); });
+    proc.on('error', e => reject(e.code === 'ENOENT' ? new Error(CDPARANOIA_MISSING) : e));
     proc.on('close', code => {
       if (code === 0 && fs.existsSync(outPath)) resolve();
       else reject(new Error(`cdparanoia exit ${code}: ${stderr.slice(-300)}`));
-    });
-  });
-}
-
-function ripTrackFfmpeg(trackNum, outPath) {
-  return new Promise((resolve, reject) => {
-    const input = cdInputArg(trackNum);
-    const args = ['-y', '-i', input, '-f', 'wav', outPath];
-    const proc = spawn(FFMPEG, args);
-    let stderr = '';
-    proc.stderr.on('data', d => { stderr += d; });
-    proc.on('error', reject);
-    proc.on('close', code => {
-      if (code === 0 && fs.existsSync(outPath)) resolve();
-      else reject(new Error(`ffmpeg exit ${code}: ${stderr.slice(-300)}`));
     });
   });
 }
@@ -1053,187 +991,144 @@ async function ripTrack(trackNum, outPath, toc = null) {
     return ripTrackWin32(trackNum, outPath);
   }
 
-  // ffmpeg bundlé → toujours ffmpeg
-  if (BUNDLED_FFMPEG) return ripTrackFfmpeg(trackNum, outPath);
-
-  // Linux standalone → cdparanoia avec fallback ffmpeg
-  if (PLATFORM === 'linux') {
-    const fast = !!loadSettings().fast_rip_enabled;
-    try {
-      return await ripTrackCdparanoia(trackNum, outPath, fast);
-    } catch (e) {
-      // spawn() (pas de shell) émet ENOENT si le binaire est absent — pas "exit 127"
-      if (e.code === 'ENOENT' || e.message.includes('exit 127') || e.message.includes('not found')) {
-        return ripTrackFfmpeg(trackNum, outPath);
-      }
-      throw e;
-    }
-  }
-
-  return ripTrackFfmpeg(trackNum, outPath);
+  // Linux — cdparanoia, seul lecteur possible (aucun build ffmpeg-static ne lit les CD)
+  return ripTrackCdparanoia(trackNum, outPath, !!loadSettings().fast_rip_enabled);
 }
 
 // ============================================================
 // Upload vers le backend RadioStation
 // ============================================================
 
+// Un titre comme « "Heroes" » cassait l'en-tête : même échappement que les navigateurs.
+function escapeMultipartName(name) {
+  return String(name).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+}
+
+// Décrit le corps multipart sans charger l'audio : un CD entier (~700 Mo) lu en mémoire puis
+// concaténé demandait plus d'1,4 Go.
 function buildMultipart(files, metadataJson) {
-  const boundary = `RipBound${Date.now()}`;
-  const parts = [];
-
-  parts.push(Buffer.from(
-    `--${boundary}\r\n` +
-    `Content-Disposition: form-data; name="metadata"\r\n\r\n` +
-    `${metadataJson}\r\n`
-  ));
-
+  const boundary = `RipBound${crypto.randomBytes(12).toString('hex')}`;
+  const segments = [Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="metadata"\r\n\r\n${metadataJson}\r\n`
+  )];
   for (const { name, filePath } of files) {
-    parts.push(Buffer.from(
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="files"; filename="${name}"\r\n` +
-      `Content-Type: audio/wav\r\n\r\n`
-    ));
-    parts.push(fs.readFileSync(filePath));
-    parts.push(Buffer.from('\r\n'));
+    segments.push(
+      Buffer.from(
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="files"; filename="${escapeMultipartName(name)}"\r\n` +
+        `Content-Type: audio/wav\r\n\r\n`
+      ),
+      { filePath, size: fs.statSync(filePath).size },
+      Buffer.from('\r\n'),
+    );
   }
+  segments.push(Buffer.from(`--${boundary}--\r\n`));
+  return {
+    length: segments.reduce((n, seg) => n + (Buffer.isBuffer(seg) ? seg.length : seg.size), 0),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    async *stream() {
+      for (const seg of segments) {
+        if (Buffer.isBuffer(seg)) yield seg;
+        else yield* fs.createReadStream(seg.filePath);
+      }
+    },
+  };
+}
 
-  parts.push(Buffer.from(`--${boundary}--\r\n`));
-  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
+// Appel serveur-à-serveur vers RadioStation — PAS une requête navigateur : évite tout souci de
+// CORS entre la page locale et un backend dont CORS_ORIGINS est restrictif. `body` : chaîne ou
+// itérable asynchrone (envoi en flux). `timeout` : inactivité réseau max.
+function backendRequest(backendUrl, authToken, method, backendPath, { body, headers = {}, timeout = 120000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(backendPath, backendUrl);
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request(u, {
+      method,
+      timeout,
+      headers: { ...headers, ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}) },
+    }, res => {
+      res.setEncoding('utf8');
+      let d = '';
+      res.on('data', c => { d += c; });
+      res.on('error', reject);
+      res.on('end', () => {
+        let parsed = null;
+        try { parsed = JSON.parse(d); } catch { /* réponse non JSON */ }
+        if (res.statusCode >= 200 && res.statusCode < 300 && parsed !== null) return resolve(parsed);
+        const detail = parsed?.detail;
+        reject(new Error(detail
+          ? (typeof detail === 'string' ? detail : JSON.stringify(detail)) // 422 FastAPI = tableau
+          : `HTTP ${res.statusCode}: ${d.slice(0, 200)}`));
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('RadioStation ne répond pas (délai dépassé)')));
+    if (body && typeof body !== 'string') pipeline(body, req).catch(reject);
+    else req.end(body);
+  });
 }
 
 function uploadToBackend(backendUrl, authToken, files, metaArr) {
-  const { body, contentType } = buildMultipart(files, JSON.stringify(metaArr));
-  return new Promise((resolve, reject) => {
-    const u = new URL('/api/importer/upload-with-metadata', backendUrl);
-    const port = u.port ? parseInt(u.port, 10) : (u.protocol === 'https:' ? 443 : 80);
-    const opts = {
-      method: 'POST',
-      hostname: u.hostname,
-      port,
-      path: u.pathname + u.search,
-      headers: {
-        'Content-Type': contentType,
-        'Content-Length': body.length,
-        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      },
-    };
-    const mod = u.protocol === 'https:' ? https : http;
-    const req = mod.request(opts, res => {
-      let d = '';
-      res.on('data', c => { d += c; });
-      res.on('end', () => {
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          try { resolve(JSON.parse(d)); } catch { resolve({}); }
-        } else {
-          reject(new Error(`HTTP ${res.statusCode}: ${d.slice(0, 200)}`));
-        }
-      });
-    });
-    req.on('error', reject);
-    req.write(body);
-    req.end();
+  const mp = buildMultipart(files, JSON.stringify(metaArr));
+  return backendRequest(backendUrl, authToken, 'POST', '/api/importer/upload-with-metadata', {
+    body: mp.stream(),
+    headers: { 'Content-Type': mp.contentType, 'Content-Length': mp.length },
+    timeout: 10 * 60000, // le backend peut analyser longuement après réception
   });
 }
 
-// Finalise un import (POST /api/importer/import distant) — appel serveur-à-serveur, PAS une
-// requête navigateur : évite tout souci de CORS entre la page locale (127.0.0.1:19847) et un
-// backend dont CORS_ORIGINS est configuré de façon restrictive (observé en prod : liste
-// explicite localhost:3000/5173, ne contient pas notre origine locale). Même pattern que
-// uploadToBackend, en JSON plutôt qu'en multipart.
-// backendPath paramétrable (au lieu du littéral figé /api/importer/import) : réutilisé pour
-// les 4 types d'import (titre/jingle/spot/promo, cf. PLAN-IMPORT-MULTITYPE.md du repo principal).
+// backendPath paramétrable : titre / jingle / spot / promo
 function proxyImportToBackend(backendUrl, authToken, payload, backendPath = '/api/importer/import') {
   const body = JSON.stringify(payload);
-  return new Promise((resolve, reject) => {
-    const u = new URL(backendPath, backendUrl);
-    const port = u.port ? parseInt(u.port, 10) : (u.protocol === 'https:' ? 443 : 80);
-    const opts = {
-      method: 'POST',
-      hostname: u.hostname,
-      port,
-      path: u.pathname + u.search,
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body),
-        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      },
-    };
-    const mod = u.protocol === 'https:' ? https : http;
-    const req = mod.request(opts, res => {
-      let d = '';
-      res.on('data', c => { d += c; });
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(d);
-          if (res.statusCode >= 200 && res.statusCode < 300) resolve(parsed);
-          else reject(new Error(parsed.detail || `HTTP ${res.statusCode}`));
-        } catch {
-          reject(new Error(`HTTP ${res.statusCode}: ${d.slice(0, 200)}`));
-        }
-      });
-    });
-    req.on('error', reject);
-    req.write(body);
-    req.end();
+  return backendRequest(backendUrl, authToken, 'POST', backendPath, {
+    body,
+    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
   });
 }
 
-// Proxy GET serveur-à-serveur (mêmes raisons anti-CORS que proxyImportToBackend) — utilisé
-// pour peupler les selects campagne/catégorie du flux spot/promo dans local-ui. Allowlist de
-// chemins backend explicite dans les routes appelantes (pas de proxy générique par chemin
-// arbitraire, pour ne pas réintroduire la faille CORS déjà corrigée : cf. isAllowedOrigin).
+// Allowlist de chemins backend dans les routes appelantes (pas de proxy générique).
 function proxyGetFromBackend(backendUrl, authToken, backendPath) {
-  return new Promise((resolve, reject) => {
-    const u = new URL(backendPath, backendUrl);
-    const port = u.port ? parseInt(u.port, 10) : (u.protocol === 'https:' ? 443 : 80);
-    const opts = {
-      method: 'GET',
-      hostname: u.hostname,
-      port,
-      path: u.pathname + u.search,
-      headers: {
-        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      },
-    };
-    const mod = u.protocol === 'https:' ? https : http;
-    const req = mod.request(opts, res => {
-      let d = '';
-      res.on('data', c => { d += c; });
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(d);
-          if (res.statusCode >= 200 && res.statusCode < 300) resolve(parsed);
-          else reject(new Error(parsed.detail || `HTTP ${res.statusCode}`));
-        } catch {
-          reject(new Error(`HTTP ${res.statusCode}: ${d.slice(0, 200)}`));
-        }
-      });
-    });
-    req.on('error', reject);
-    req.end();
-  });
+  return backendRequest(backendUrl, authToken, 'GET', backendPath, { timeout: 30000 });
 }
 
 // ============================================================
 // Cache TOC — lu une fois et réutilisé pour le rip
 // ============================================================
 
-let _tocCache = null; // { toc, mbData, discId, fetchedAt }
+let _tocCache = null; // { toc, mbData, discId }
 
+// La table des matières est relue à chaque fois (quelques secondes au plus) : la réutiliser
+// pendant plusieurs minutes attribuait les titres et positions du CD précédent au suivant.
+// Seule la réponse MusicBrainz est conservée, tant que c'est le même disque.
 async function getTocWithMb() {
-  if (_tocCache && Date.now() - _tocCache.fetchedAt < 120000) return _tocCache;
-  await quitMusicIfRunning();
   const toc = await getToc();
-  if (!toc.tracks.length) return null;
+  if (!toc.tracks.length) {
+    _tocCache = null;
+    if (toc.error) throw new Error(toc.error);
+    return null;
+  }
   const discId = computeMbDiscId(toc);
-  const mbData = await lookupMb(discId);
-  _tocCache = { toc, mbData, discId, fetchedAt: Date.now() };
+  const mbData = _tocCache?.discId === discId && _tocCache.mbData ? _tocCache.mbData : await lookupMb(discId);
+  _tocCache = { toc, mbData, discId };
   return _tocCache;
 }
 
 // ============================================================
 // Workflow principal
 // ============================================================
+
+// Sans réglage explicite, ffmpeg réencode mp3/aac à 128 kbit/s : chaque coupe, montage ou
+// normalisation dégradait nettement le fichier. Mêmes réglages que le backend
+// (audio_normalize.py::_CODEC_ARGS), AAC aligné sur /files/convert.
+const OUTPUT_CODEC_ARGS = {
+  '.mp3': ['-c:a', 'libmp3lame', '-q:a', '2'],
+  '.flac': ['-c:a', 'flac'],
+  '.wav': ['-c:a', 'pcm_s16le'],
+  '.ogg': ['-c:a', 'libvorbis', '-q:a', '6'],
+  '.m4a': ['-c:a', 'aac', '-b:a', '256k'],
+  '.aac': ['-c:a', 'aac', '-b:a', '256k'],
+};
+function outputCodecArgs(ext) { return OUTPUT_CODEC_ARGS[ext.toLowerCase()] || []; }
 
 // ---- Coupe physique locale (silence/déchet en tête/queue, Phase 2b) ----
 // Appelé une seule fois par piste, avant confirmation d'upload — start_ms/end_ms sont des
@@ -1261,7 +1156,7 @@ function trimWavFile(filePath, startMs, endMs) {
     if (endMs != null && endMs > startMs) {
       args.push('-t', ((endMs - startMs) / 1000).toFixed(3));
     }
-    args.push(tmpOut);
+    args.push(...outputCodecArgs(ext), tmpOut);
 
     const proc = spawn(FFMPEG, args);
     let stderr = '';
@@ -1286,22 +1181,27 @@ function trimWavFile(filePath, startMs, endMs) {
   });
 }
 
-function probeLocalDurationSeconds(filePath) {
+// { duration (s), sampleRate } lus dans l'en-tête affiché par ffmpeg (sans sortie, il quitte
+// en erreur : normal). Champs null si illisible.
+function probeAudio(filePath) {
   return new Promise((resolve) => {
-    const proc = spawn(FFPROBE, [
-      '-v', 'quiet',
-      '-show_entries', 'format=duration',
-      '-of', 'csv=p=0',
-      filePath,
-    ]);
+    const proc = spawn(FFMPEG, ['-hide_banner', '-i', filePath]);
     let out = '';
-    proc.stdout.on('data', d => { out += d.toString(); });
-    proc.on('error', () => resolve(null));
+    proc.stderr.on('data', d => { out += d.toString(); });
+    proc.on('error', () => resolve({ duration: null, sampleRate: null }));
     proc.on('close', () => {
-      const sec = parseFloat(out.trim());
-      resolve(Number.isFinite(sec) ? sec : null);
+      const d = /Duration:\s*(\d+):(\d+):([\d.]+)/.exec(out);
+      const sr = /Audio:.*?(\d+) Hz/.exec(out);
+      resolve({
+        duration: d ? +d[1] * 3600 + +d[2] * 60 + parseFloat(d[3]) : null,
+        sampleRate: sr ? +sr[1] : null,
+      });
     });
   });
+}
+
+async function probeLocalDurationSeconds(filePath) {
+  return (await probeAudio(filePath)).duration;
 }
 
 // ============================================================
@@ -1417,7 +1317,7 @@ function buildVolumeExpr(points) {
 
 /**
  * true si le payload demande plus qu'une coupe tête/queue (montage interne, volume ou
- * fondu) — décidé AVANT tout ffprobe : un échec de sonde ne doit jamais faire retomber
+ * fondu) — décidé AVANT la sonde de durée : un échec de sonde ne doit jamais faire retomber
  * silencieusement sur trimWavFile en ignorant les effets demandés.
  */
 function editNeedsFullPass(payload) {
@@ -1476,7 +1376,7 @@ function buildEditFilter(edit) {
  */
 async function applyAudioEdit(filePath, payload) {
   const durationSeconds = await probeLocalDurationSeconds(filePath);
-  if (!durationSeconds) throw new Error('Durée du fichier indéterminable (ffprobe)');
+  if (!durationSeconds) throw new Error('Durée du fichier indéterminable');
   const edit = normalizeEditPayload(payload, Math.round(durationSeconds * 1000));
   const filter = buildEditFilter(edit);
 
@@ -1484,7 +1384,7 @@ async function applyAudioEdit(filePath, payload) {
   const base = ext ? filePath.slice(0, -ext.length) : filePath;
   const tmpOut = `${base}.edit-${Date.now()}${ext}`;
   try {
-    await runFfmpeg(['-y', '-i', filePath, '-filter_complex', filter, '-map', '[out]', tmpOut]);
+    await runFfmpeg(['-y', '-i', filePath, '-filter_complex', filter, '-map', '[out]', ...outputCodecArgs(ext), tmpOut]);
     fs.renameSync(tmpOut, filePath);
   } catch (e) {
     try { fs.unlinkSync(tmpOut); } catch { /* rien à nettoyer */ }
@@ -1609,7 +1509,9 @@ function detectLoudnessLufs(filePath) {
       // DIZAINES de LU (mesuré : -44.7 annoncé au lieu de -15.7 réel sur une fixture de
       // test), le gain de normalisation auto saturant alors au clamp ±24 dB — pas un simple
       // écart de mesure de <1 dB comme les autres bugs déjà documentés dans ce fichier.
-      const m = /Integrated loudness:\s*\n\s*I:\s*([-\d.]+)\s*LUFS/.exec(stderr);
+      // DERNIER résumé : ffmpeg 6.0 (celui livré avec l'app) en affiche deux, le premier vide
+      // (-70 LUFS) — lire le premier donnait « aucune mesure » à chaque fois.
+      const m = [...stderr.matchAll(/Integrated loudness:\s*\n\s*I:\s*([-\d.]+)\s*LUFS/g)].pop();
       if (m) {
         const lufs = parseFloat(m[1]);
         if (lufs >= -60 && lufs <= 0) return resolve(Math.round(lufs * 10) / 10);
@@ -1624,20 +1526,6 @@ function detectLoudnessLufs(filePath) {
 const AUTO_NORMALIZE_TARGET_LUFS = -14;
 const AUTO_NORMALIZE_TRUE_PEAK_DBTP = -1.0; // même seuil anti-écrêtage que le reste du code (peak+gain <= -1 dBFS)
 const AUTO_NORMALIZE_SKIP_THRESHOLD_DB = 0.5;
-
-// Port de audio_normalize.py::_CODEC_ARGS (backend) — sans ça, ffmpeg encode la sortie mp3
-// avec ses paramètres par défaut (128 kbps CBR, mesuré) au lieu de préserver une qualité
-// correcte : plus de perte = plus de dérive de la loudness mesurée après réencodage (0.6 dB
-// de résidu constaté avec les défauts ffmpeg vs 0.2 dB avec ces réglages, sur la même
-// fixture mp3 réelle) — en plus d'être un vrai appauvrissement audible du fichier.
-const NORMALIZE_CODEC_ARGS = {
-  '.mp3': ['-c:a', 'libmp3lame', '-q:a', '2'],
-  '.flac': ['-c:a', 'flac'],
-  '.wav': ['-c:a', 'pcm_s16le'],
-  '.ogg': ['-c:a', 'libvorbis', '-q:a', '6'],
-  '.m4a': ['-c:a', 'aac', '-b:a', '192k'],
-  '.aac': ['-c:a', 'aac', '-b:a', '192k'],
-};
 
 // Mesure ebur128+loudnorm (1re passe, `print_format=json`) — nécessaire pour la 2e passe
 // (measured_I/TP/LRA/thresh + offset repris tels quels, cf. doc ffmpeg loudnorm : réutiliser
@@ -1666,6 +1554,21 @@ function measureLoudnorm(filePath) {
   });
 }
 
+// Cibles pour lesquelles loudnorm reste un simple gain constant : le gain est plafonné par la
+// marge de crête (le titre reste alors un peu sous -14 LUFS) et LRA suit celle du titre.
+function linearLoudnormTargets(measured) {
+  const inputI = parseFloat(measured.input_i);
+  const headroom = AUTO_NORMALIZE_TRUE_PEAK_DBTP - parseFloat(measured.input_tp);
+  const wanted = AUTO_NORMALIZE_TARGET_LUFS - inputI;
+  // 0.05 dB de marge : loudnorm compare avec des mesures arrondies au centième. Titre déjà
+  // au-dessus de la crête cible et trop faible : on n'y touche pas (gain 0).
+  const gain = wanted > 0 ? Math.max(0, Math.min(wanted, headroom - 0.05)) : Math.min(wanted, headroom - 0.05);
+  return {
+    targetI: Math.max(-70, inputI + gain),
+    targetLra: Math.min(50, Math.max(11, Math.ceil(parseFloat(measured.input_lra) || 0) + 1)),
+  };
+}
+
 // Retourne la loudness_lufs RÉELLE du fichier tel qu'il est stocké après cet appel — que le
 // gain ait été appliqué ou skippé (déjà proche de la cible). `null` signifie spécifiquement
 // "aucune mesure disponible" (échec ffmpeg), jamais "rien à faire".
@@ -1688,8 +1591,10 @@ function measureLoudnorm(filePath) {
 //    PAS de compression dynamique) — mesuré ~0.2 dB de résidu en UNE seule passe d'écriture
 //    sur la même fixture (vs ~0.7 dB avec `volume=XdB` en une passe). `TP` (true peak,
 //    suréchantillonné) remplace le cap anti-écrêtage manuel basé sur `astats` (peak simple
-//    échantillon) — `linear=true` réduit lui-même le gain si la cible TP serait dépassée,
-//    même garantie anti-écrêtage que l'ancien code, plus précise.
+//    échantillon).
+// 4. `linear=true` ne réduit PAS le gain si la cible TP est dépassée (ni si la dynamique du
+//    titre excède LRA) : ffmpeg bascule alors en compression dynamique ET sort en 192 kHz.
+//    linearLoudnormTargets() choisit des cibles qui garantissent le mode linéaire.
 async function performAutoNormalize(filePath) {
   try {
     const measured = await measureLoudnorm(filePath);
@@ -1700,12 +1605,15 @@ async function performAutoNormalize(filePath) {
     const ext = path.extname(filePath);
     const base = ext ? filePath.slice(0, -ext.length) : filePath;
     const tmpOut = `${base}.normalize-${Date.now()}${ext}`;
-    const filter = `loudnorm=I=${AUTO_NORMALIZE_TARGET_LUFS}:TP=${AUTO_NORMALIZE_TRUE_PEAK_DBTP}:LRA=11:` +
+    const { targetI, targetLra } = linearLoudnormTargets(measured);
+    if (Math.abs(inputI - targetI) < AUTO_NORMALIZE_SKIP_THRESHOLD_DB) return Math.round(inputI * 10) / 10;
+    const { sampleRate } = await probeAudio(filePath);
+    const filter = `loudnorm=I=${targetI.toFixed(2)}:TP=${AUTO_NORMALIZE_TRUE_PEAK_DBTP}:LRA=${targetLra.toFixed(2)}:` +
       `measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}:` +
-      `measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true`;
+      `measured_thresh=${measured.input_thresh}:offset=0:linear=true`;
     try {
-      const codecArgs = NORMALIZE_CODEC_ARGS[ext.toLowerCase()] || [];
-      await runFfmpeg(['-y', '-i', filePath, '-af', filter, ...codecArgs, tmpOut]);
+      const rateArgs = sampleRate ? ['-ar', String(sampleRate)] : [];
+      await runFfmpeg(['-y', '-i', filePath, '-af', filter, ...rateArgs, ...outputCodecArgs(ext), tmpOut]);
       fs.renameSync(tmpOut, filePath);
     } catch (e) {
       try { fs.unlinkSync(tmpOut); } catch { /* rien à nettoyer */ }
@@ -1766,6 +1674,28 @@ async function detectStartType(filePath, cueInSeconds = 0) {
 // Port de importer.py::detect_intro_outro (ffmpeg silencedetect) — utilisé par le bouton
 // "Détecter automatiquement" des cue points, uniquement côté app locale (jamais exposé dans
 // CuePointsEditor.vue web, décision actée Phase 4).
+// Seuls comptent un silence qui DÉMARRE le fichier et un silence qui le TERMINE : une pause au
+// milieu du titre était prise pour la fin de l'intro (et pour le début de l'outro).
+function parseSilenceCue(output) {
+  const EDGE_S = 0.1;
+  const dm = /Duration:\s*(\d+):(\d+):([\d.]+)/.exec(output);
+  const duration = dm ? +dm[1] * 3600 + +dm[2] * 60 + parseFloat(dm[3]) : 0;
+  const silences = [];
+  for (const m of output.matchAll(/silence_(start|end):\s*(-?[\d.]+)/g)) {
+    if (m[1] === 'start') silences.push({ start: parseFloat(m[2]), end: null });
+    else if (silences.length) silences[silences.length - 1].end = parseFloat(m[2]);
+  }
+  const first = silences[0];
+  const last = silences[silences.length - 1];
+  const round = v => Math.round(v * 10) / 10;
+  const wholeFile = first && first.start <= EDGE_S && (first.end == null || first.end >= duration - EDGE_S);
+  if (!duration || !silences.length || wholeFile) return { intro_seconds: 0, outro_seconds: 0 };
+  return {
+    intro_seconds: first.start <= EDGE_S ? round(first.end) : 0,
+    outro_seconds: last.end == null || last.end >= duration - EDGE_S ? round(duration - last.start) : 0,
+  };
+}
+
 function detectSilenceCue(filePath) {
   return new Promise((resolve) => {
     const proc = spawn(FFMPEG, ['-i', filePath, '-af', 'silencedetect=noise=-50dB:d=0.5', '-f', 'null', NULL_OUTPUT]);
@@ -1773,51 +1703,24 @@ function detectSilenceCue(filePath) {
     proc.stderr.on('data', d => { stderr += d.toString(); });
     proc.on('error', () => resolve({ intro_seconds: 0, outro_seconds: 0 }));
     proc.on('close', () => {
-      let intro = 0, outro = 0, duration = 0, introSet = false;
-      for (const line of stderr.split('\n')) {
-        if (line.includes('silence_end') && !introSet) {
-          const m = line.match(/silence_end:\s*([-\d.]+)/);
-          if (m) { intro = parseFloat(m[1]); introSet = true; }
-        }
-        if (line.includes('Duration')) {
-          const m = line.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
-          if (m) duration = parseFloat(m[1]) * 3600 + parseFloat(m[2]) * 60 + parseFloat(m[3]);
-        }
-        if (line.includes('silence_start')) {
-          const m = line.match(/silence_start:\s*([-\d.]+)/);
-          if (m && duration > 0) outro = duration - parseFloat(m[1]);
-        }
-      }
-      resolve({ intro_seconds: Math.round(intro * 10) / 10, outro_seconds: Math.round(outro * 10) / 10 });
+      resolve(parseSilenceCue(stderr));
     });
   });
 }
 
 async function doRip(backendUrl, authToken, trackNumbers = null, trackOverrides = null) {
-  await quitMusicIfRunning();
-
-  ripState = {
-    status: 'detecting',
-    totalTracks: 0, currentTrack: 0, progress: 0,
-    fileIds: [], filesMetadata: [], mbMetadata: null, error: null,
-  };
-
+  // Avant tout await : deux POST /rip simultanés passaient sinon tous les deux le contrôle 409.
+  ripState = initialRipState('detecting');
+  discardPendingRip(); // sinon « réessayer l'envoi » pourrait renvoyer les pistes du CD précédent
   _cdStatusCache = { ts: 0, data: null };
 
   const rippedPaths = [];
 
   try {
-    let toc, mbData;
-    if (_tocCache && Date.now() - _tocCache.fetchedAt < 300000) {
-      toc = _tocCache.toc;
-      mbData = _tocCache.mbData;
-    } else {
-      toc = await getToc();
-      if (!toc.tracks.length) throw new Error('Aucun disque audio détecté dans le lecteur');
-      const discId = computeMbDiscId(toc);
-      mbData = await lookupMb(discId);
-      _tocCache = { toc, mbData, discId: discId, fetchedAt: Date.now() };
-    }
+    await quitMusicIfRunning();
+    const disc = await getTocWithMb();
+    if (!disc) throw new Error('Aucun disque audio détecté dans le lecteur');
+    const { toc, mbData } = disc;
 
     // Filtrer les pistes si une sélection est fournie
     const tracksToRip = trackNumbers && trackNumbers.length > 0
@@ -1840,8 +1743,8 @@ async function doRip(backendUrl, authToken, trackNumbers = null, trackOverrides 
       const fname = `track${String(tnum).padStart(2, '0')}.wav`;
       const fpath = path.join(TMP_DIR, fname);
 
+      rippedPaths.push(fpath); // avant le rip : un fichier partiel doit aussi être nettoyé
       await ripTrack(tnum, fpath, toc);
-      rippedPaths.push(fpath);
 
       // Retrouver l'index original de la piste dans la TOC pour les métadonnées MB
       const origIdx = toc.tracks.findIndex(t => t.number === tnum);
@@ -1910,8 +1813,10 @@ async function doRip(backendUrl, authToken, trackNumbers = null, trackOverrides 
 // non selon les appels /trim reçus entretemps, puis nettoyage des fichiers temporaires locaux.
 async function finishRip() {
   if (!_pendingRip) return;
-  const { backendUrl, authToken, files, rippedPaths } = _pendingRip;
+  const { backendUrl, authToken, files } = _pendingRip;
   ripState.pendingFiles = undefined;
+  ripState.error = null;
+  ripState.canRetryUpload = false;
 
   try {
     ripState.progress = 90;
@@ -1932,13 +1837,11 @@ async function finishRip() {
     // prendre plusieurs minutes, un simple accroc réseau lors de l'upload final ne doit
     // jamais forcer à tout re-riper le CD (bug réel constaté : EHOSTUNREACH transitoire
     // supprimait quand même les fichiers déjà rippés).
-    _pendingRip = null;
-    for (const fpath of rippedPaths) {
-      try { fs.unlinkSync(fpath); } catch { /* ignore */ }
-    }
+    discardPendingRip();
   } catch (e) {
     ripState.status = 'error';
     ripState.error = e.message;
+    ripState.canRetryUpload = true;
     console.error('[finishRip]', e.message);
     // _pendingRip conservé volontairement : POST /rip/retry-upload relance l'upload avec
     // les mêmes fichiers déjà sur disque, sans repasser par le lecteur CD.
@@ -1989,7 +1892,44 @@ function jsonResp(res, status, data) {
   res.end(body);
 }
 
-const server = http.createServer(async (req, res) => {
+const RIP_BUSY = ['detecting', 'ripping', 'normalizing', 'trimming', 'uploading'];
+
+function httpError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+// Toujours un objet : corps vide, JSON invalide, `null` ou tableau → {}
+async function readJsonBody(req, maxBytes = 5 * 1024 * 1024) {
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > maxBytes) throw httpError(413, 'Requête trop volumineuse');
+    chunks.push(c);
+  }
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+// Anti « DNS rebinding » : un site tiers dont le domaine pointe soudain sur 127.0.0.1 serait vu
+// comme même origine par le navigateur ; son en-tête Host, lui, garde le nom du site.
+function isLocalHost(host) {
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host || '');
+}
+
+function sendFile(res, filePath, contentType, onClose) {
+  const { size } = fs.statSync(filePath);
+  res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': size, ...res.corsHeaders });
+  // pipeline : ferme le fichier si le client coupe, et n'explose pas sur erreur de lecture
+  pipeline(fs.createReadStream(filePath), res).catch(() => {}).finally(() => onClose?.());
+}
+
+async function handleRequest(req, res) {
+  if (!isLocalHost(req.headers.host)) throw httpError(403, 'Hôte non autorisé');
   const origin = req.headers.origin;
   if (origin && !isAllowedOrigin(origin)) {
     res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -2004,7 +1944,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const { pathname } = new URL(req.url, `http://localhost:${PORT}`);
+  let url;
+  try { url = new URL(`http://localhost${req.url}`); } catch { throw httpError(400, 'URL invalide'); }
+  const { pathname } = url;
 
   if (req.method === 'GET' && pathname === '/status') {
     const cd = await checkCd();
@@ -2017,7 +1959,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/update-check') {
-    const force = new URL(req.url, `http://localhost:${PORT}`).searchParams.get('force') === 'true';
+    const force = url.searchParams.get('force') === 'true';
     const result = await checkForUpdates(force);
     return jsonResp(res, 200, {
       current_version: APP_VERSION,
@@ -2032,6 +1974,8 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && pathname === '/toc') {
     try {
+      if (RIP_BUSY.includes(ripState.status)) return jsonResp(res, 409, { error: 'Rip en cours' });
+      await quitMusicIfRunning();
       const cached = await getTocWithMb();
       if (!cached) return jsonResp(res, 200, { tracks: [], discId: null, albumArtist: '', albumTitle: '', year: null });
       const { toc, mbData, discId } = cached;
@@ -2060,41 +2004,35 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/rip') {
-    if (['detecting', 'ripping', 'normalizing', 'trimming', 'uploading'].includes(ripState.status)) {
-      return jsonResp(res, 409, { error: 'Rip déjà en cours' });
-    }
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      // Mode autonome (Phase 2c) : sans auth_token de session (pas de navigateur), retomber sur
-      // le jeton d'appareil appairé stocké localement — même en-tête Authorization: Bearer côté
-      // backend, qui distingue les deux via get_current_user_or_device_token. Le backend garde
-      // toujours la priorité quand un navigateur pilote la requête (comportement inchangé).
-      const stored = loadSettings();
-      const backendUrl = payload.backend_url || stored.server_url || process.env.RADIOSTATION_URL || 'http://localhost:8000';
-      const authToken = payload.auth_token || stored.device_token || '';
-      const trackNumbers = Array.isArray(payload.track_numbers) && payload.track_numbers.length > 0
-        ? payload.track_numbers.map(Number).filter(n => n > 0)
-        : null;
-      // Titres/artistes édités par l'utilisateur sur l'écran de sélection (local-ui) —
-      // prioritaires sur MusicBrainz. Optionnel : le flux web n'envoie que track_numbers.
-      const trackOverrides = new Map();
-      if (Array.isArray(payload.tracks)) {
-        for (const t of payload.tracks) {
-          const num = Number(t?.number);
-          if (num > 0) {
-            trackOverrides.set(num, {
-              title: typeof t.title === 'string' ? t.title.trim() : '',
-              artist: typeof t.artist === 'string' ? t.artist.trim() : '',
-            });
-          }
+    const payload = await readJsonBody(req);
+    // Après lecture du corps : aucun await entre ce contrôle et le changement d'état de doRip
+    if (RIP_BUSY.includes(ripState.status)) return jsonResp(res, 409, { error: 'Rip déjà en cours' });
+    // Mode autonome (Phase 2c) : sans auth_token de session (pas de navigateur), retomber sur
+    // le jeton d'appareil appairé stocké localement — même en-tête Authorization: Bearer côté
+    // backend, qui distingue les deux via get_current_user_or_device_token. Le backend garde
+    // toujours la priorité quand un navigateur pilote la requête (comportement inchangé).
+    const stored = loadSettings();
+    const backendUrl = payload.backend_url || stored.server_url || process.env.RADIOSTATION_URL || 'http://localhost:8000';
+    const authToken = payload.auth_token || stored.device_token || '';
+    const trackNumbers = Array.isArray(payload.track_numbers) && payload.track_numbers.length > 0
+      ? payload.track_numbers.map(Number).filter(n => n > 0)
+      : null;
+    // Titres/artistes édités par l'utilisateur sur l'écran de sélection (local-ui) —
+    // prioritaires sur MusicBrainz. Optionnel : le flux web n'envoie que track_numbers.
+    const trackOverrides = new Map();
+    if (Array.isArray(payload.tracks)) {
+      for (const t of payload.tracks) {
+        const num = Number(t?.number);
+        if (num > 0) {
+          trackOverrides.set(num, {
+            title: typeof t.title === 'string' ? t.title.trim() : '',
+            artist: typeof t.artist === 'string' ? t.artist.trim() : '',
+          });
         }
       }
-      doRip(backendUrl, authToken, trackNumbers, trackOverrides).catch(e => console.error('[rip]', e));
-      jsonResp(res, 200, { status: 'started' });
-    });
+    }
+    doRip(backendUrl, authToken, trackNumbers, trackOverrides).catch(e => console.error('[rip]', e));
+    jsonResp(res, 200, { status: 'started' });
     return;
   }
 
@@ -2105,35 +2043,30 @@ const server = http.createServer(async (req, res) => {
     if (ripState.status !== 'trimming' || !_pendingRip) {
       return jsonResp(res, 409, { error: 'Aucune piste en attente de coupe' });
     }
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      const trackNumber = Number(payload.track_number);
-      const startMs = Number(payload.start_ms) || 0;
-      const endMs = payload.end_ms != null ? Number(payload.end_ms) : null;
-      const file = _pendingRip?.files.find(f => f.meta.track_number === trackNumber);
-      if (!file) return jsonResp(res, 404, { error: 'Piste inconnue' });
-      try {
-        // Montage/volume/fondus (éditeur unifié v1.7) → une passe filter_complex ;
-        // simple coupe tête/queue → chemin historique trimWavFile (plus léger).
-        if (editNeedsFullPass(payload)) {
-          await applyAudioEdit(file.filePath, payload);
-        } else {
-          await trimWavFile(file.filePath, startMs, endMs);
-        }
-        // Le fichier vient d'être réécrit : les zones vocales détectées au rip sont
-        // exprimées dans l'ancienne timeline — on les retire pour que l'auto-sélection
-        // backend ne place pas la zone jingle au mauvais endroit (l'UI envoie de toute
-        // façon la zone explicite remappée via /import, cf. overlay_zone_* côté backend).
-        delete file.meta.vocal_zones;
-        const durationSeconds = await probeLocalDurationSeconds(file.filePath);
-        jsonResp(res, 200, { status: 'trimmed', track_number: trackNumber, duration_seconds: durationSeconds });
-      } catch (e) {
-        jsonResp(res, 500, { error: e.message });
+    const payload = await readJsonBody(req);
+    const trackNumber = Number(payload.track_number);
+    const startMs = Number(payload.start_ms) || 0;
+    const endMs = payload.end_ms != null ? Number(payload.end_ms) : null;
+    const file = _pendingRip?.files.find(f => f.meta.track_number === trackNumber);
+    if (!file) return jsonResp(res, 404, { error: 'Piste inconnue' });
+    try {
+      // Montage/volume/fondus (éditeur unifié v1.7) → une passe filter_complex ;
+      // simple coupe tête/queue → chemin historique trimWavFile (plus léger).
+      if (editNeedsFullPass(payload)) {
+        await applyAudioEdit(file.filePath, payload);
+      } else {
+        await trimWavFile(file.filePath, startMs, endMs);
       }
-    });
+      // Le fichier vient d'être réécrit : les zones vocales détectées au rip sont
+      // exprimées dans l'ancienne timeline — on les retire pour que l'auto-sélection
+      // backend ne place pas la zone jingle au mauvais endroit (l'UI envoie de toute
+      // façon la zone explicite remappée via /import, cf. overlay_zone_* côté backend).
+      delete file.meta.vocal_zones;
+      const durationSeconds = await probeLocalDurationSeconds(file.filePath);
+      jsonResp(res, 200, { status: 'trimmed', track_number: trackNumber, duration_seconds: durationSeconds });
+    } catch (e) {
+      jsonResp(res, 500, { error: e.message });
+    }
     return;
   }
 
@@ -2144,20 +2077,15 @@ const server = http.createServer(async (req, res) => {
     if (ripState.status !== 'trimming' || !_pendingRip) {
       return jsonResp(res, 409, { error: 'Aucune piste en attente de coupe' });
     }
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      const file = _pendingRip?.files.find(f => f.meta.track_number === Number(payload.track_number));
-      if (!file) return jsonResp(res, 404, { error: 'Piste inconnue' });
-      if (!file.meta.vocal_zones && !file._vocalAnalyzed) {
-        const zones = await analyzeVocalZones(file.filePath, null);
-        file._vocalAnalyzed = true;
-        if (zones.length > 0) file.meta.vocal_zones = zones;
-      }
-      jsonResp(res, 200, { track_number: file.meta.track_number, zones: file.meta.vocal_zones || [] });
-    });
+    const payload = await readJsonBody(req);
+    const file = _pendingRip?.files.find(f => f.meta.track_number === Number(payload.track_number));
+    if (!file) return jsonResp(res, 404, { error: 'Piste inconnue' });
+    if (!file.meta.vocal_zones && !file._vocalAnalyzed) {
+      const zones = await analyzeVocalZones(file.filePath, null);
+      file._vocalAnalyzed = true;
+      if (zones.length > 0) file.meta.vocal_zones = zones;
+    }
+    jsonResp(res, 200, { track_number: file.meta.track_number, zones: file.meta.vocal_zones || [] });
     return;
   }
 
@@ -2169,6 +2097,18 @@ const server = http.createServer(async (req, res) => {
     finishRip().catch(e => console.error('[rip/confirm]', e));
     jsonResp(res, 200, { status: 'confirmed' });
     return;
+  }
+
+  // ── Retour à zéro : CD terminé, erreur ou abandon pendant l'édition. Sans cette route, l'état
+  // 'done'/'error' restait figé et l'interface y revenait sans fin (jusqu'au redémarrage).
+  if (req.method === 'POST' && pathname === '/rip/reset') {
+    if (RIP_BUSY.includes(ripState.status) && ripState.status !== 'trimming') {
+      return jsonResp(res, 409, { error: 'Rip en cours' });
+    }
+    discardPendingRip();
+    ripState = initialRipState();
+    _cdStatusCache = { ts: 0, data: null };
+    return jsonResp(res, 200, { status: 'idle' });
   }
 
   // ── Réessai de l'upload final après échec réseau (ex. EHOSTUNREACH) — les fichiers
@@ -2226,128 +2166,103 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/files/convert') {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      const entry = _localFiles.get(payload.file_id);
-      if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
-      const format = payload.format || 'original';
-      if (!['original', 'flac', 'aac'].includes(format)) {
-        return jsonResp(res, 400, { error: 'Format invalide. Valeurs: original, flac, aac' });
-      }
-      if (format === 'original') {
-        entry.convertedPath = null;
-        return jsonResp(res, 200, { status: 'done', file_id: payload.file_id, format });
-      }
-      const outExt = format === 'flac' ? '.flac' : '.m4a';
-      const outPath = path.join(entry.dir, `converted${outExt}`);
-      const args = format === 'flac'
-        ? ['-y', '-i', entry.filePath, '-c:a', 'flac', outPath]
-        : ['-y', '-i', entry.filePath, '-c:a', 'aac', '-b:a', '256k', outPath];
-      try {
-        await runFfmpeg(args);
-        entry.convertedPath = outPath;
-        jsonResp(res, 200, { status: 'done', file_id: payload.file_id, format });
-      } catch (e) {
-        jsonResp(res, 500, { error: e.message });
-      }
-    });
+    const payload = await readJsonBody(req);
+    const entry = _localFiles.get(payload.file_id);
+    if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
+    const format = payload.format || 'original';
+    if (!['original', 'flac', 'aac'].includes(format)) {
+      return jsonResp(res, 400, { error: 'Format invalide. Valeurs: original, flac, aac' });
+    }
+    if (format === 'original') {
+      entry.convertedPath = null;
+      return jsonResp(res, 200, { status: 'done', file_id: payload.file_id, format });
+    }
+    const outExt = format === 'flac' ? '.flac' : '.m4a';
+    const outPath = path.join(entry.dir, `converted${outExt}`);
+    const args = format === 'flac'
+      ? ['-y', '-i', entry.filePath, '-c:a', 'flac', outPath]
+      : ['-y', '-i', entry.filePath, '-c:a', 'aac', '-b:a', '256k', outPath];
+    try {
+      await runFfmpeg(args);
+      entry.convertedPath = outPath;
+      jsonResp(res, 200, { status: 'done', file_id: payload.file_id, format });
+    } catch (e) {
+      jsonResp(res, 500, { error: e.message });
+    }
     return;
   }
 
   if (req.method === 'POST' && pathname === '/files/trim') {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      const entry = _localFiles.get(payload.file_id);
-      if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
-      const startMs = Number(payload.start_ms) || 0;
-      const endMs = payload.end_ms != null ? Number(payload.end_ms) : null;
-      const targetPath = entry.convertedPath || entry.filePath;
-      try {
-        // Même aiguillage que /trim (CD) : montage/volume/fondus → filter_complex.
-        if (editNeedsFullPass(payload)) {
-          await applyAudioEdit(targetPath, payload);
-        } else {
-          await trimWavFile(targetPath, startMs, endMs);
-        }
-        entry.vocalZones = undefined; // timeline modifiée → zones vocales caduques
-        const durationSeconds = await probeLocalDurationSeconds(targetPath);
-        jsonResp(res, 200, { status: 'trimmed', file_id: payload.file_id, duration_seconds: durationSeconds });
-      } catch (e) {
-        jsonResp(res, 500, { error: e.message });
+    const payload = await readJsonBody(req);
+    const entry = _localFiles.get(payload.file_id);
+    if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
+    const startMs = Number(payload.start_ms) || 0;
+    const endMs = payload.end_ms != null ? Number(payload.end_ms) : null;
+    const targetPath = entry.convertedPath || entry.filePath;
+    try {
+      // Même aiguillage que /trim (CD) : montage/volume/fondus → filter_complex.
+      if (editNeedsFullPass(payload)) {
+        await applyAudioEdit(targetPath, payload);
+      } else {
+        await trimWavFile(targetPath, startMs, endMs);
       }
-    });
+      entry.vocalZones = undefined; // timeline modifiée → zones vocales caduques
+      const durationSeconds = await probeLocalDurationSeconds(targetPath);
+      jsonResp(res, 200, { status: 'trimmed', file_id: payload.file_id, duration_seconds: durationSeconds });
+    } catch (e) {
+      jsonResp(res, 500, { error: e.message });
+    }
     return;
   }
 
   // ── Analyse vocale d'un fichier local (mode « Jingle intérieur » de l'éditeur) ──
   // Toujours à la demande, sur clic du bouton « Analyser la voix » (jamais automatique).
   if (req.method === 'POST' && pathname === '/files/analyze-vocal') {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      const entry = _localFiles.get(payload.file_id);
-      if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
-      if (entry.vocalZones === undefined) {
-        const targetPath = entry.convertedPath || entry.filePath;
-        const durationSeconds = await probeLocalDurationSeconds(targetPath);
-        entry.vocalZones = await analyzeVocalZones(targetPath, durationSeconds ? durationSeconds * 1000 : null);
-      }
-      jsonResp(res, 200, { file_id: payload.file_id, zones: entry.vocalZones || [] });
-    });
+    const payload = await readJsonBody(req);
+    const entry = _localFiles.get(payload.file_id);
+    if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
+    if (entry.vocalZones === undefined) {
+      const targetPath = entry.convertedPath || entry.filePath;
+      const durationSeconds = await probeLocalDurationSeconds(targetPath);
+      entry.vocalZones = await analyzeVocalZones(targetPath, durationSeconds ? durationSeconds * 1000 : null);
+    }
+    jsonResp(res, 200, { file_id: payload.file_id, zones: entry.vocalZones || [] });
     return;
   }
 
   if (req.method === 'POST' && pathname === '/files/detect-cue') {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      const entry = _localFiles.get(payload.file_id);
-      if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
-      const targetPath = entry.convertedPath || entry.filePath;
-      const cue = await detectSilenceCue(targetPath);
-      jsonResp(res, 200, { file_id: payload.file_id, ...cue });
-    });
+    const payload = await readJsonBody(req);
+    const entry = _localFiles.get(payload.file_id);
+    if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
+    const targetPath = entry.convertedPath || entry.filePath;
+    const cue = await detectSilenceCue(targetPath);
+    jsonResp(res, 200, { file_id: payload.file_id, ...cue });
     return;
   }
 
   if (req.method === 'POST' && pathname === '/files/analyze-loudness') {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      const entry = _localFiles.get(payload.file_id);
-      if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
-      const targetPath = entry.convertedPath || entry.filePath;
-      const cueInSeconds = Number(payload.cue_in_seconds) || 0;
-      try {
-        const [loudnessLufs, statsGlobal, endType, startType] = await Promise.all([
-          detectLoudnessLufs(targetPath),
-          getVolumeStats(targetPath),
-          detectEndType(targetPath),
-          detectStartType(targetPath, cueInSeconds),
-        ]);
-        jsonResp(res, 200, {
-          file_id: payload.file_id,
-          loudness_lufs: loudnessLufs,
-          energy: detectEnergyFromMean(statsGlobal?.mean),
-          end_type: endType,
-          start_type: startType,
-        });
-      } catch (e) {
-        jsonResp(res, 500, { error: e.message });
-      }
-    });
+    const payload = await readJsonBody(req);
+    const entry = _localFiles.get(payload.file_id);
+    if (!entry) return jsonResp(res, 404, { error: 'Fichier inconnu' });
+    const targetPath = entry.convertedPath || entry.filePath;
+    const cueInSeconds = Number(payload.cue_in_seconds) || 0;
+    try {
+      const [loudnessLufs, statsGlobal, endType, startType] = await Promise.all([
+        detectLoudnessLufs(targetPath),
+        getVolumeStats(targetPath),
+        detectEndType(targetPath),
+        detectStartType(targetPath, cueInSeconds),
+      ]);
+      jsonResp(res, 200, {
+        file_id: payload.file_id,
+        loudness_lufs: loudnessLufs,
+        energy: detectEnergyFromMean(statsGlobal?.mean),
+        end_type: endType,
+        start_type: startType,
+      });
+    } catch (e) {
+      jsonResp(res, 500, { error: e.message });
+    }
     return;
   }
 
@@ -2356,63 +2271,58 @@ const server = http.createServer(async (req, res) => {
   // la coupe/cue de tous les fichiers sélectionnés. Les file_id retournés sont ensuite
   // consommés un par un via /import (proxy déjà générique, inchangé par Phase 4).
   if (req.method === 'POST' && pathname === '/files/finish') {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      const items = Array.isArray(payload.items) ? payload.items : [];
-      if (!items.length) return jsonResp(res, 400, { error: 'Aucun fichier à envoyer' });
+    const payload = await readJsonBody(req);
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    if (!items.length) return jsonResp(res, 400, { error: 'Aucun fichier à envoyer' });
 
-      const stored = loadSettings();
-      const backendUrl = stored.server_url || process.env.RADIOSTATION_URL || 'http://localhost:8000';
-      const authToken = stored.device_token || '';
+    const stored = loadSettings();
+    const backendUrl = stored.server_url || process.env.RADIOSTATION_URL || 'http://localhost:8000';
+    const authToken = stored.device_token || '';
 
-      const files = [];
-      const metaArr = [];
-      const sentItemIdx = []; // index (dans items) de chaque fichier réellement envoyé
-      for (const [idx, it] of items.entries()) {
+    const files = [];
+    const metaArr = [];
+    const sentItemIdx = []; // index (dans items) de chaque fichier réellement envoyé
+    for (const [idx, it] of items.entries()) {
+      const entry = _localFiles.get(it.file_id);
+      if (!entry) continue; // ex. serveur redémarré entre l'upload local et l'envoi
+      const targetPath = entry.convertedPath || entry.filePath;
+      const ext = path.extname(targetPath);
+      const safeName = (it.title || entry.originalName || 'track').replace(/[/\\:*?"<>|\x00-\x1f]/g, '_');
+      files.push({ name: `${safeName}${ext}`, filePath: targetPath });
+      metaArr.push({ title: it.title, artist: it.artist, album: it.album, year: it.year });
+      sentItemIdx.push(idx);
+    }
+    if (!files.length) return jsonResp(res, 400, { error: 'Fichiers introuvables (session expirée ?)' });
+
+    try {
+      const upResult = await uploadToBackend(backendUrl, authToken, files, metaArr);
+      // Réponse ALIGNÉE sur items (null aux positions skippées) : le client mappe
+      // file_ids[i] → items[i] par index — un item inconnu silencieusement omis
+      // décalerait tous les suivants (mauvais backendFileId → mauvais titre/cue au
+      // /import suivant). Bug réel trouvé par test le 16 juil 2026.
+      const upFiles = upResult.files || [];
+      const fileIds = new Array(items.length).fill(null);
+      const filesMetadata = new Array(items.length).fill(null);
+      sentItemIdx.forEach((itemIdx, k) => {
+        fileIds[itemIdx] = upFiles[k]?.file_id || null;
+        filesMetadata[itemIdx] = upFiles[k]?.metadata || {};
+      });
+      jsonResp(res, 200, { file_ids: fileIds, files_metadata: filesMetadata });
+      // Nettoyage seulement après succès confirmé : un accroc réseau lors de l'upload ne
+      // doit pas supprimer les fichiers déjà convertis/coupés — même bug que finishRip()
+      // (CD) évité ici. Sur erreur, _localFiles reste utilisable pour un nouvel essai via
+      // un second POST /files/finish avec les mêmes file_id (aucun endpoint dédié : le
+      // frontend renvoie simplement la même requête).
+      for (const it of items) {
         const entry = _localFiles.get(it.file_id);
-        if (!entry) continue; // ex. serveur redémarré entre l'upload local et l'envoi
-        const targetPath = entry.convertedPath || entry.filePath;
-        const ext = path.extname(targetPath);
-        const safeName = (it.title || entry.originalName || 'track').replace(/[/\\]/g, '_');
-        files.push({ name: `${safeName}${ext}`, filePath: targetPath });
-        metaArr.push({ title: it.title, artist: it.artist, album: it.album, year: it.year });
-        sentItemIdx.push(idx);
-      }
-      if (!files.length) return jsonResp(res, 400, { error: 'Fichiers introuvables (session expirée ?)' });
-
-      try {
-        const upResult = await uploadToBackend(backendUrl, authToken, files, metaArr);
-        // Réponse ALIGNÉE sur items (null aux positions skippées) : le client mappe
-        // file_ids[i] → items[i] par index — un item inconnu silencieusement omis
-        // décalerait tous les suivants (mauvais backendFileId → mauvais titre/cue au
-        // /import suivant). Bug réel trouvé par test le 16 juil 2026.
-        const upFiles = upResult.files || [];
-        const fileIds = new Array(items.length).fill(null);
-        const filesMetadata = new Array(items.length).fill(null);
-        sentItemIdx.forEach((itemIdx, k) => {
-          fileIds[itemIdx] = upFiles[k]?.file_id || null;
-          filesMetadata[itemIdx] = upFiles[k]?.metadata || {};
-        });
-        jsonResp(res, 200, { file_ids: fileIds, files_metadata: filesMetadata });
-        // Nettoyage seulement après succès confirmé : un accroc réseau lors de l'upload ne
-        // doit pas supprimer les fichiers déjà convertis/coupés — même bug que finishRip()
-        // (CD) évité ici. Sur erreur, _localFiles reste utilisable pour un nouvel essai via
-        // un second POST /files/finish avec les mêmes file_id (aucun endpoint dédié : le
-        // frontend renvoie simplement la même requête).
-        for (const it of items) {
-          const entry = _localFiles.get(it.file_id);
-          if (entry) {
-            try { fs.rmSync(entry.dir, { recursive: true, force: true }); } catch { /* ignore */ }
-            _localFiles.delete(it.file_id);
-          }
+        if (entry) {
+          try { fs.rmSync(entry.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+          _localFiles.delete(it.file_id);
         }
-      } catch (e) {
-        jsonResp(res, 502, { error: e.message });
       }
-    });
+    } catch (e) {
+      jsonResp(res, 502, { error: e.message });
+    }
     return;
   }
 
@@ -2423,14 +2333,11 @@ const server = http.createServer(async (req, res) => {
     if (!entry || !fs.existsSync(targetPath)) {
       return jsonResp(res, 404, { error: 'Fichier indisponible' });
     }
-    const stat = fs.statSync(targetPath);
     const audioMime = {
       '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4',
       '.aac': 'audio/aac', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg',
     }[path.extname(targetPath).toLowerCase()] || 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': audioMime, 'Content-Length': stat.size, ...res.corsHeaders });
-    fs.createReadStream(targetPath).pipe(res);
-    return;
+    return sendFile(res, targetPath, audioMime);
   }
 
   // ── Préecoute d'une piste déjà rippée (statut 'trimming', avant upload) ──────
@@ -2443,10 +2350,7 @@ const server = http.createServer(async (req, res) => {
     if (!file || !fs.existsSync(file.filePath)) {
       return jsonResp(res, 404, { error: 'Piste indisponible' });
     }
-    const stat = fs.statSync(file.filePath);
-    res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': stat.size, ...res.corsHeaders });
-    fs.createReadStream(file.filePath).pipe(res);
-    return;
+    return sendFile(res, file.filePath, 'audio/wav');
   }
 
   if (req.method === 'GET' && pathname === '/diagnostics') {
@@ -2474,78 +2378,18 @@ const server = http.createServer(async (req, res) => {
       return jsonResp(res, 400, { error: 'Numéro de piste invalide' });
     }
 
-    const sendWavFile = (filePath) => {
-      const stat = fs.statSync(filePath);
-      res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': stat.size, ...res.corsHeaders });
-      const rs = fs.createReadStream(filePath);
-      rs.pipe(res);
-      const cleanup = () => { try { fs.unlinkSync(filePath); } catch {} };
-      res.on('finish', cleanup);
-      res.on('close', cleanup);
-    };
+    if (RIP_BUSY.includes(ripState.status)) return jsonResp(res, 409, { error: 'Lecteur occupé par le rip' });
 
-    if (PLATFORM === 'darwin') {
-      // Priorité 1 : volume monté /Volumes (fichiers .cdda → afconvert)
-      const cd = findMacosCdVolume();
-      if (cd && cd.trackFiles[trackNum - 1]) {
-        const tmpPath = path.join(os.tmpdir(), `rspreview-${trackNum}-${Date.now()}.wav`);
-        try {
-          await ripTrackAfconvert(path.join(cd.volumePath, cd.trackFiles[trackNum - 1]), tmpPath);
-          return sendWavFile(tmpPath);
-        } catch (e) {
-          try { fs.unlinkSync(tmpPath); } catch {}
-          return jsonResp(res, 500, { error: e.message });
-        }
-      }
-      // Priorité 2 : dd depuis /dev/rdiskN (offsets relatifs → +150 pour dd)
-      const device = getMacosCdDevice();
-      const toc = _tocCache?.toc;
-      if (device && toc && toc.tracks.length >= trackNum) {
-        const track = toc.tracks[trackNum - 1];
-        const next  = toc.tracks[trackNum];
-        const start = track.offset + 150;
-        const count = (next ? next.offset : toc.leadout) - track.offset;
-        if (count > 0) {
-          const dd = spawn('dd', [`if=${device}`, 'bs=2352', `skip=${start}`, `count=${count}`]);
-          const ff = spawn(FFMPEG, ['-y', '-f', 's16le', '-ar', '44100', '-ac', '2', '-i', 'pipe:0', '-f', 'wav', 'pipe:1']);
-          dd.stdout.pipe(ff.stdin);
-          let ffHeaderSent = false;
-          dd.on('error', () => { try { ff.stdin.destroy(); } catch {} });
-          ff.on('error', (e) => {
-            try { dd.kill(); } catch {}
-            if (!ffHeaderSent) return jsonResp(res, 500, { error: e.message });
-            try { res.end(); } catch {}
-          });
-          ff.stdout.on('data', chunk => {
-            if (!ffHeaderSent) {
-              res.writeHead(200, { 'Content-Type': 'audio/wav', ...res.corsHeaders });
-              ffHeaderSent = true;
-            }
-            res.write(chunk);
-          });
-          ff.on('close', () => res.end());
-          res.on('close', () => { try { dd.kill(); } catch {} try { ff.kill(); } catch {} });
-          return;
-        }
-      }
-      return jsonResp(res, 503, { error: 'CD non disponible pour la préecoute' });
+    // Même lecteur que le rip, sur les 3 OS (cdda:// n'a jamais fonctionné avec ffmpeg)
+    const tmpPath = path.join(os.tmpdir(), `rspreview-${trackNum}-${crypto.randomBytes(6).toString('hex')}.wav`);
+    const cleanup = () => { try { fs.unlinkSync(tmpPath); } catch { /* jamais créé */ } };
+    try {
+      await ripTrack(trackNum, tmpPath, _tocCache?.toc);
+    } catch (e) {
+      cleanup();
+      return jsonResp(res, 503, { error: e.message });
     }
-
-    // Linux / Windows : cdda:// → ffmpeg → WAV pipe
-    const input = cdInputArg(trackNum);
-    const ff = spawn(FFMPEG, ['-y', '-i', input, '-f', 'wav', 'pipe:1']);
-    let ffHeaderSent = false;
-    ff.stdout.on('data', chunk => {
-      if (!ffHeaderSent) {
-        res.writeHead(200, { 'Content-Type': 'audio/wav', ...res.corsHeaders });
-        ffHeaderSent = true;
-      }
-      res.write(chunk);
-    });
-    ff.on('close', () => res.end());
-    ff.on('error', (e) => { if (!ffHeaderSent) jsonResp(res, 500, { error: e.message }); else res.end(); });
-    res.on('close', () => { try { ff.kill(); } catch {} });
-    return;
+    return sendFile(res, tmpPath, 'audio/wav', cleanup);
   }
 
   // ── Paramètres ──────────────────────────────────────────────────────────────
@@ -2554,23 +2398,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/settings') {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      // Les trays natifs (Swift/C#/Python) spawnent ce serveur en process séparé — cet endpoint
-      // HTTP est leur seul moyen d'écrire dans settings.json, y compris pour stocker
-      // server_url/device_token après un appairage (Phase 2c) — pas seulement vocal_analysis_level.
-      const updates = {};
-      if (payload.vocal_analysis_level !== undefined && ['fast', 'precise', 'precise_eco'].includes(payload.vocal_analysis_level)) updates.vocal_analysis_level = payload.vocal_analysis_level;
-      if (payload.fast_rip_enabled !== undefined) updates.fast_rip_enabled = !!payload.fast_rip_enabled;
-      if (payload.normalize_on_import_enabled !== undefined) updates.normalize_on_import_enabled = !!payload.normalize_on_import_enabled;
-      if (payload.server_url !== undefined) updates.server_url = String(payload.server_url);
-      if (payload.device_token !== undefined) updates.device_token = String(payload.device_token);
-      const s = saveSettings(updates);
-      jsonResp(res, 200, s);
-    });
+    const payload = await readJsonBody(req);
+    // Les trays natifs (Swift/C#/Python) spawnent ce serveur en process séparé — cet endpoint
+    // HTTP est leur seul moyen d'écrire dans settings.json, y compris pour stocker
+    // server_url/device_token après un appairage (Phase 2c) — pas seulement vocal_analysis_level.
+    const updates = {};
+    if (payload.vocal_analysis_level !== undefined && ['fast', 'precise', 'precise_eco'].includes(payload.vocal_analysis_level)) updates.vocal_analysis_level = payload.vocal_analysis_level;
+    if (payload.fast_rip_enabled !== undefined) updates.fast_rip_enabled = !!payload.fast_rip_enabled;
+    if (payload.normalize_on_import_enabled !== undefined) updates.normalize_on_import_enabled = !!payload.normalize_on_import_enabled;
+    if (payload.server_url !== undefined) updates.server_url = String(payload.server_url);
+    if (payload.device_token !== undefined) updates.device_token = String(payload.device_token);
+    const s = saveSettings(updates);
+    jsonResp(res, 200, s);
     return;
   }
 
@@ -2582,18 +2421,13 @@ const server = http.createServer(async (req, res) => {
     if (!settings.server_url || !settings.device_token) {
       return jsonResp(res, 401, { error: "Application non appairée — connectez-la d'abord depuis le site." });
     }
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      try {
-        const result = await proxyImportToBackend(settings.server_url, settings.device_token, payload);
-        jsonResp(res, 200, result);
-      } catch (e) {
-        jsonResp(res, 502, { error: e.message });
-      }
-    });
+    const payload = await readJsonBody(req);
+    try {
+      const result = await proxyImportToBackend(settings.server_url, settings.device_token, payload);
+      jsonResp(res, 200, result);
+    } catch (e) {
+      jsonResp(res, 502, { error: e.message });
+    }
     return;
   }
 
@@ -2610,20 +2444,15 @@ const server = http.createServer(async (req, res) => {
     if (!settings.server_url || !settings.device_token) {
       return jsonResp(res, 401, { error: "Application non appairée — connectez-la d'abord depuis le site." });
     }
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', async () => {
-      let payload = {};
-      try { payload = JSON.parse(body); } catch { /* ignore */ }
-      try {
-        const result = await proxyImportToBackend(
-          settings.server_url, settings.device_token, payload, MULTI_TYPE_IMPORT_ROUTES[pathname],
-        );
-        jsonResp(res, 200, result);
-      } catch (e) {
-        jsonResp(res, 502, { error: e.message });
-      }
-    });
+    const payload = await readJsonBody(req);
+    try {
+      const result = await proxyImportToBackend(
+        settings.server_url, settings.device_token, payload, MULTI_TYPE_IMPORT_ROUTES[pathname],
+      );
+      jsonResp(res, 200, result);
+    } catch (e) {
+      jsonResp(res, 502, { error: e.message });
+    }
     return;
   }
 
@@ -2660,20 +2489,38 @@ const server = http.createServer(async (req, res) => {
       return jsonResp(res, 404, { error: 'Fichier introuvable' });
     }
     const ext = path.extname(filePath);
-    const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css' }[ext] || 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': mime, ...res.corsHeaders });
-    fs.createReadStream(filePath).pipe(res);
-    return;
+    const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }[ext] || 'application/octet-stream';
+    return sendFile(res, filePath, mime);
   }
 
   jsonResp(res, 404, { error: 'Not found' });
+}
+
+// Filet unique : une exception dans une route (URL invalide, binaire non exécutable…) devenait
+// une promesse rejetée non gérée, ce qui arrête Node — donc toute l'application.
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch(e => {
+    if (!e.statusCode) console.error(`[http] ${req.method} ${req.url} :`, e);
+    if (res.headersSent) return res.destroy();
+    jsonResp(res, e.statusCode || 500, { error: e.message });
+  });
 });
 
 // ============================================================
 // Démarrage
 // ============================================================
 
+server.on('error', e => {
+  console.error(e.code === 'EADDRINUSE'
+    ? `Port ${PORT} déjà utilisé : Import Studio est sans doute déjà lancé.`
+    : `Serveur : ${e.message}`);
+  process.exit(1);
+});
+
 server.listen(PORT, '127.0.0.1', () => {
+  // Fichiers d'une session précédente abandonnée (jusqu'à ~700 Mo par CD). Seulement une fois
+  // le port obtenu : une seconde instance ne doit pas vider ceux de la première.
+  fs.rmSync(TMP_DIR, { recursive: true, force: true });
   console.log(`RadioStation Import Studio v${APP_VERSION} — http://127.0.0.1:${PORT}`);
   console.log(`Plateforme : ${PLATFORM} | ffmpeg bundlé : ${BUNDLED_FFMPEG}`);
   if (PLATFORM === 'win32') console.log(`Lecteur CD : ${getCdDevice()}`);

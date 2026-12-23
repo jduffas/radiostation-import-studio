@@ -1,36 +1,77 @@
 # CLAUDE.md
 
-Ce fichier guide Claude Code (claude.ai/code) pour ce dépôt.
+Ce fichier guide Claude Code (claude.ai/code) pour ce dépôt. Répondre en français.
 
-## Stack
+**RadioStation Import Studio** (ex-« CD Ripper », renommé en v1.6) : application de bureau qui
+importe des CD audio ou des fichiers locaux vers un serveur RadioStation, avec montage, volume,
+fondus, cue points et zone de jingle. Le dossier local garde l'ancien nom ; le dépôt GitHub
+s'appelle désormais `jduffas/radiostation-import-studio` (l'ancienne URL redirige).
 
-Coquille native par OS (Electron a été retiré, v1.3.0) :
+**Toujours `git fetch` avant de commencer** : le développement se fait aussi depuis une autre
+machine, et cette copie a déjà eu 96 commits de retard.
 
-- **macOS** : `swift-tray/App.swift` — app AppKit menu bar (`.accessory`, pas d'icône
-  Dock), utilise `NSStatusItem` pour le menu et `UNUserNotificationCenter` pour les
-  notifications. Gère aussi l'appairage autonome via le schéma d'URL
-  `radiostation-cdripper://pair?server=…&code=…` (Apple Event `kAEGetURL`).
-- **Windows / Linux** : coquilles équivalentes dans `csharp-tray/` et `python-tray/`.
-- **`main.js`** : serveur Node.js partagé par les 3 OS, spawné comme process séparé
-  (pas de `require()` direct) par chaque coquille, écoute sur `127.0.0.1:19847`.
-  Expose `/status` et `/settings` (GET/POST, ex. `vocal_analysis_enabled`,
-  `server_url`, `device_token`).
+## Architecture
 
-Les réglages persistés côté client vivent dans `~/.radiostation-cd-ripper/settings.json`.
+- **`main.js`** : serveur Node partagé par les 3 OS, sur `127.0.0.1:19847`, lancé comme process
+  séparé par la coquille. Lecture CD, ffmpeg, envoi vers RadioStation (`backendRequest`).
+- **`local-ui/`** : interface (JS sans framework ni étape de build), servie par `main.js`.
+- **`vocal-precise.js`** : analyse vocale « précise » optionnelle (ONNX, modèle de 64 Mo
+  téléchargé au premier usage) ; `models/bd.rnnn` sert à l'analyse rapide.
+- **Coquilles natives** (icône système, fenêtre webview, appairage
+  `radiostation-importstudio://pair?server=…&code=…`) : `swift-tray/App.swift` (macOS),
+  `csharp-tray/` (Windows, .NET 10), `python-tray/main.py` (Linux).
 
-## Build macOS
+Réglages : `~/.radiostation-import-studio/settings.json` (contient le jeton d'appareil, droits
+0600) ; l'ancien `~/.radiostation-cd-ripper/` n'est lu qu'en repli. Journal macOS :
+`~/Library/Caches/fr.radiostation.import-studio/server.log`.
+
+### Lecture des CD
+
+| OS | Méthode |
+|---|---|
+| macOS | volume monté + `afconvert`, sinon `dd` ; table des matières par `drutil` |
+| Windows | `RadioStationImportStudio.exe --cd-toc / --cd-rip` (`CdReaderWin.cs`) |
+| Linux | `cdparanoia`, à installer sur le système |
+
+### Pièges connus
+
+- ffmpeg-static ne sait pas lire `cdda://`, sur aucun OS.
+- Ne pas réintroduire `ffprobe-static` : son binaire « darwin/arm64 » est en réalité x86_64. La
+  durée vient de `probeAudio()` (ffmpeg).
+- Le ffmpeg livré est en version 6.0 : ses sorties diffèrent parfois du ffmpeg système (deux
+  résumés `ebur128`). Tester avec le binaire de `node_modules/ffmpeg-static`.
+- `loudnorm linear=true` repasse seul en compression dynamique (sortie 192 kHz) si la crête ou la
+  dynamique dépasse la cible : passer par `linearLoudnormTargets()`.
+- WKWebView n'affiche ni `alert()` ni sélecteur de fichiers sans méthode dédiée du
+  `WKUIDelegate`. Dans l'interface, utiliser `notify()`.
+- État du rip : `idle → detecting → ripping → normalizing → trimming → uploading → done | error` ;
+  seul `POST /rip/reset` ramène à `idle`.
+
+## Tests
 
 ```bash
-./scripts/build-mac-native.sh arm64   # Apple Silicon
-./scripts/build-mac-native.sh x64     # Intel
+npm test    # toute la suite ; résultats détaillés dans tests/.tmp/logs/
 ```
 
-Le script compile `App.swift` avec `swiftc`, télécharge un Node.js autonome, embarque
-`main.js` + `node_modules` (prod uniquement) dans `Contents/Resources`, extrait les
-binaires `ffmpeg`/`ffprobe` avec des shims légers, puis génère le DMG.
+Les tests d'interface demandent Playwright, volontairement absent de `package.json` (il serait
+embarqué dans l'app) : l'installer ailleurs et définir
+`PLAYWRIGHT_MODULE=/chemin/node_modules/playwright`, sinon ils sont sautés. `cd-flow-tests.js`
+joue le parcours CD complet avec un faux `cdparanoia` : aucun lecteur requis. La CI
+(`tests.yml`) lance tout sur Ubuntu et macOS.
 
-Binaire produit : `dist-native/RadioStation-CD-Ripper.dmg` (app : `dist-native/RadioStation CD Ripper.app`).
+Non couvert : lecture d'un vrai CD, coquilles natives, `CdReaderWin.cs`.
 
-La signature codesign et la notarisation ne s'activent que si `APPLE_CERT_AVAILABLE=true`
-et les identifiants Apple (`APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`)
-sont fournis — un build local sans compte développeur les ignore simplement.
+## Build et publication
+
+```bash
+./scripts/build-mac-native.sh arm64   # ou x64 → dist-native/RadioStation-Import-Studio.dmg
+```
+
+Compile la coquille, télécharge Node 24, embarque ffmpeg et vérifie l'architecture de chaque
+binaire. macOS 13.5 minimum (exigence de Node 24). Signature et notarisation seulement si
+`APPLE_CERT_AVAILABLE=true` avec `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`.
+
+- `build-native-test.yml` (manuel, ou en poussant une branche `build-test/*`) : construit les 3 OS
+  sans publier. À faire avant chaque tag.
+- `release.yml` : pousser un tag `vX.Y.Z` construit et **publie** la release pour tous les
+  utilisateurs. La version vient de `package.json`.

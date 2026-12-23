@@ -108,6 +108,25 @@ async function loadCampaignLists() {
   if (appMode === 'files' && filesStep === 'select') render()
 }
 
+// ---- Messages non bloquants ----
+// Remplace alert(), qui fige la page (et n'affichait rien dans la fenêtre macOS).
+function notify(message, type = 'error') {
+  let $box = document.getElementById('toasts')
+  if (!$box) {
+    $box = document.createElement('div')
+    $box.id = 'toasts'
+    $box.setAttribute('role', 'alert')
+    document.body.appendChild($box)
+  }
+  const $toast = document.createElement('div')
+  $toast.className = `toast toast-${type}`
+  $toast.textContent = message
+  $toast.title = 'Cliquer pour fermer'
+  $toast.onclick = () => $toast.remove()
+  $box.appendChild($toast)
+  setTimeout(() => $toast.remove(), 8000)
+}
+
 // ---- HTTP ----
 async function api(path, opts = {}) {
   const res = await fetch(path, opts)
@@ -224,7 +243,7 @@ $fastRipToggle.onchange = async () => {
     })
   } catch (e) {
     $fastRipToggle.checked = !enabled // revert
-    alert("Impossible de sauvegarder le réglage : " + e.message)
+    notify("Impossible de sauvegarder le réglage : " + e.message)
   }
 }
 
@@ -238,7 +257,7 @@ $normalizeToggle.onchange = async () => {
     })
   } catch (e) {
     $normalizeToggle.checked = !enabled // revert
-    alert("Impossible de sauvegarder le réglage : " + e.message)
+    notify("Impossible de sauvegarder le réglage : " + e.message)
   }
 }
 
@@ -302,7 +321,7 @@ function renderIdle() {
     <div class="card">
       <div class="card-header">${detected ? `CD détecté — ${cdStatus.trackCount} piste(s)` : 'Aucun disque'}</div>
       <div class="card-body">
-        <p class="hint">${detected ? 'Prêt à lire la table des matières.' : 'Insérez un CD audio pour commencer.'}</p>
+        <p class="hint">${detected ? 'Prêt à lire la table des matières.' : escapeHtml(cdStatus?.cdError || 'Insérez un CD audio pour commencer.')}</p>
         <button class="btn" id="btn-toc" ${detected ? '' : 'disabled'}>Sélectionner les pistes…</button>
       </div>
       <div class="actions">
@@ -418,7 +437,7 @@ function renderTocSelection() {
 
 async function startRip() {
   const selected = tocTracks.filter(t => t.selected)
-  if (!selected.length) { alert('Sélectionnez au moins une piste.'); return }
+  if (!selected.length) { notify('Sélectionnez au moins une piste.'); return }
   try {
     await api('/rip', {
       method: 'POST',
@@ -431,12 +450,13 @@ async function startRip() {
       }),
     })
     localView = 'boot'
+    sendResults = [] // sinon un CD de même longueur reprenait les titres du précédent
     Object.keys(localCuePoints).forEach(k => delete localCuePoints[k])
     trimIndex = 0
     await tick()
     resumePolling() // ripping/analyzing/uploading doivent se rafraîchir automatiquement
   } catch (e) {
-    alert('Impossible de démarrer le rip : ' + e.message)
+    notify('Impossible de démarrer le rip : ' + e.message)
   }
 }
 
@@ -461,22 +481,50 @@ function renderRipError() {
     <div class="card">
       <div class="card-body">
         <div class="error-box">Erreur : ${escapeHtml(currentRipState.error || 'inconnue')}</div>
-        <p class="hint">Si l'erreur vient du réseau (ex. serveur RadioStation injoignable), les
-        pistes déjà rippées sont conservées : "Réessayer l'envoi" relance juste l'upload, sans
-        repasser par le lecteur CD.</p>
-        <button class="btn" id="btn-retry-upload">Réessayer l'envoi</button>
-        <button class="btn-secondary" id="btn-back-idle">Retour (abandonner)</button>
+        ${currentRipState.canRetryUpload ? `
+        <p class="hint">Les pistes déjà rippées sont conservées : « Réessayer l'envoi » relance
+        juste l'envoi, sans repasser par le lecteur CD.</p>
+        <button class="btn" id="btn-retry-upload">Réessayer l'envoi</button>` : ''}
+        <button class="btn-secondary" id="btn-back-idle">${currentRipState.canRetryUpload ? 'Abandonner ces pistes' : 'Retour'}</button>
       </div>
     </div>`
-  document.getElementById('btn-back-idle').onclick = init
-  document.getElementById('btn-retry-upload').onclick = async () => {
+  document.getElementById('btn-back-idle').onclick = resetRip
+  const $retry = document.getElementById('btn-retry-upload')
+  if ($retry) $retry.onclick = async () => {
     try {
       await api('/rip/retry-upload', { method: 'POST' })
       $app.innerHTML = '<div class="card"><div class="card-body"><p class="loading">Nouvel essai d\'envoi…</p></div></div>'
       resumePolling()
     } catch (e) {
-      alert("Impossible de réessayer l'envoi : " + e.message)
+      notify("Impossible de réessayer l'envoi : " + e.message)
     }
+  }
+}
+
+// Remet le serveur local à zéro (fin de CD, erreur, abandon) puis revient à la détection du CD.
+async function resetRip() {
+  try {
+    await api('/rip/reset', { method: 'POST' })
+  } catch (e) {
+    notify('Impossible de recommencer : ' + e.message)
+    return
+  }
+  destroyWavesurfer()
+  sendResults = []
+  trimIndex = 0
+  Object.keys(localCuePoints).forEach(k => delete localCuePoints[k])
+  await enterCdMode()
+}
+
+// Double clic de confirmation : évite de perdre un rip de plusieurs minutes sur un faux clic.
+function confirmOnSecondClick(btn, label, action) {
+  const initial = btn.textContent
+  let armed = false
+  btn.onclick = () => {
+    if (armed) return action()
+    armed = true
+    btn.textContent = label
+    setTimeout(() => { armed = false; btn.textContent = initial }, 4000)
   }
 }
 
@@ -519,6 +567,7 @@ function renderTrimming() {
       </div>
       <div id="mode-panel"></div>
       <div class="actions">
+        <button class="btn-secondary btn-abandon" id="btn-abandon">Abandonner ce CD</button>
         ${trimIndex > 0 ? '<button class="btn-secondary" id="btn-prev-track">◀ Précédent</button>' : ''}
         <button class="btn-secondary" id="btn-skip-track">Passer (garder tel quel)</button>
         <button class="btn" id="btn-confirm-track">Valider et continuer</button>
@@ -541,7 +590,8 @@ function renderTrimming() {
     document.getElementById('btn-prev-track').onclick = () => { trimIndex -= 1; render() }
   }
 
-  document.getElementById('btn-skip-track').onclick = () => advanceTrimming(null)
+  confirmOnSecondClick(document.getElementById('btn-abandon'), 'Cliquer encore pour confirmer', resetRip)
+  document.getElementById('btn-skip-track').onclick = () => advanceOnce(() => advanceTrimming(null))
   document.getElementById('btn-confirm-track').onclick = onConfirmTrack
   document.getElementById('btn-reset').onclick = () => resetCurrentMode()
 }
@@ -764,7 +814,7 @@ function setupTrimWaveform(previewUrl, onReady) {
     })
     .catch((err) => {
       console.error('[setupTrimWaveform] chargement audio échoué', err)
-      alert("Impossible de charger l'aperçu audio : " + err.message)
+      notify("Impossible de charger l'aperçu audio : " + err.message)
     })
 }
 
@@ -1208,7 +1258,7 @@ function renderModePanel() {
           if ((settings.vocal_analysis_level || 'fast') !== level) throw new Error('valeur refusée')
         } catch (e) {
           $level.value = settings.vocal_analysis_level || 'fast' // revert
-          alert("Impossible de sauvegarder le réglage : " + e.message)
+          notify("Impossible de sauvegarder le réglage : " + e.message)
         }
       }
     }
@@ -2087,8 +2137,22 @@ function overlayImportFields(overlay) {
   return { overlay_zone_start_seconds: overlay.start, overlay_zone_end_seconds: overlay.end }
 }
 
+// Un double clic sur « Valider » appliquait la coupe deux fois (positions relatives au fichier
+// déjà coupé) : une seule validation à la fois.
+let advancing = false
+async function advanceOnce(fn) {
+  if (advancing) return
+  advancing = true
+  const buttons = [...document.querySelectorAll('.actions button')]
+  buttons.forEach(b => { b.disabled = true })
+  try { await fn() } finally {
+    advancing = false
+    buttons.forEach(b => { b.disabled = false })
+  }
+}
+
 async function onConfirmTrack() {
-  await advanceTrimming(collectEditPayload())
+  await advanceOnce(() => advanceTrimming(collectEditPayload()))
 }
 
 // data = résultat de collectEditPayload(), ou null pour « Passer (garder tel quel) ».
@@ -2104,7 +2168,9 @@ async function advanceTrimming(data) {
         body: JSON.stringify({ track_number: track.trackNumber, ...data.editBody }),
       })
     } catch (e) {
-      alert('Impossible de couper la piste : ' + e.message)
+      // Rester sur la piste : continuer enverrait l'audio non coupé avec des repères décalés
+      notify('Impossible de couper la piste : ' + e.message)
+      return
     }
   }
   if (data) {
@@ -2123,7 +2189,7 @@ async function advanceTrimming(data) {
     try {
       await api('/rip/confirm', { method: 'POST' })
     } catch (e) {
-      alert("Impossible de lancer l'envoi : " + e.message)
+      notify("Impossible de lancer l'envoi : " + e.message)
     }
     await tick()
     resumePolling() // uploading -> done doit se rafraîchir automatiquement
@@ -2184,7 +2250,7 @@ function renderFinalize() {
   const btnAll = document.getElementById('btn-send-all')
   if (btnAll) btnAll.onclick = sendAllTracks
   const btnNew = document.getElementById('btn-new-cd')
-  if (btnNew) btnNew.onclick = resetAfterDone
+  if (btnNew) btnNew.onclick = resetRip
 }
 
 async function sendTrack(i) {
@@ -2263,13 +2329,6 @@ function updateSendOverlay(done, total) {
 
 function hideSendOverlay() {
   if (sendOverlayEl) { sendOverlayEl.remove(); sendOverlayEl = null }
-}
-
-function resetAfterDone() {
-  sendResults = []
-  trimIndex = 0
-  Object.keys(localCuePoints).forEach(k => delete localCuePoints[k])
-  init()
 }
 
 // ══ Flux "fichiers locaux" hors CD (Phase 4) ═══════════════════════════════════════
@@ -2407,7 +2466,7 @@ async function uploadSelectedFiles(fileList) {
         backendFileId: null,
       })
     } catch (e) {
-      alert(`Échec de l'envoi de ${files[i].name} : ` + e.message)
+      notify(`Échec de l'envoi de ${files[i].name} : ` + e.message)
     }
   }
   if (!filesItems.length) { render(); return }
@@ -2493,7 +2552,7 @@ function renderFilesTrimming() {
   if (filesEditingIndex > 0) {
     document.getElementById('btn-prev-file').onclick = () => { filesEditingIndex -= 1; render() }
   }
-  document.getElementById('btn-skip-file').onclick = () => advanceFilesTrimming(null)
+  document.getElementById('btn-skip-file').onclick = () => advanceOnce(() => advanceFilesTrimming(null))
   document.getElementById('btn-confirm-file').onclick = onConfirmFilesTrack
   document.getElementById('btn-reset').onclick = () => resetCurrentMode()
 }
@@ -2524,7 +2583,7 @@ async function autoDetectCue() {
     trimMarkers.cueOutRegion?.setOptions({ start: cueOut })
     updateSummary()
   } catch (e) {
-    alert('Détection automatique impossible : ' + e.message)
+    notify('Détection automatique impossible : ' + e.message)
   }
 }
 
@@ -2576,7 +2635,7 @@ async function analyzeBpmKey(item) {
 }
 
 async function onConfirmFilesTrack() {
-  await advanceFilesTrimming(collectEditPayload())
+  await advanceOnce(() => advanceFilesTrimming(collectEditPayload()))
 }
 
 // data = résultat de collectEditPayload(), ou null pour « Passer (garder tel quel) ».
@@ -2591,7 +2650,8 @@ async function advanceFilesTrimming(data) {
         body: JSON.stringify({ file_id: item.id, ...data.editBody }),
       })
     } catch (e) {
-      alert('Impossible de couper le fichier : ' + e.message)
+      notify('Impossible de couper le fichier : ' + e.message)
+      return
     }
   }
   item.cueInSeconds = data ? data.cueInSeconds : 0
@@ -2633,17 +2693,20 @@ async function finishFilesUpload() {
   filesStep = 'sending'
   filesFinishing = true
   render()
+  // Sur un réessai, ne renvoyer que ce qui manque : le serveur local a déjà supprimé les fichiers
+  // envoyés avec succès, les redemander effaçait leur identifiant.
+  const toSend = filesItems.filter(it => !it.backendFileId)
   try {
     const result = await api('/files/finish', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        items: filesItems.map(it => ({ file_id: it.id, title: it.title, artist: it.artist, album: it.album, year: parseYear(it.year) ?? null })),
+        items: toSend.map(it => ({ file_id: it.id, title: it.title, artist: it.artist, album: it.album, year: parseYear(it.year) ?? null })),
       }),
     })
     const fileIds = result.file_ids || []
     const metas = result.files_metadata || []
-    filesItems.forEach((it, i) => {
+    toSend.forEach((it, i) => {
       it.backendFileId = fileIds[i] || null
       it.sendStatus = it.backendFileId ? 'pending' : 'error'
       it.sendError = it.backendFileId ? null : 'Échec de l\'envoi vers RadioStation'
@@ -2651,7 +2714,7 @@ async function finishFilesUpload() {
       if (!it.artist && metas[i]?.artist) it.artist = metas[i].artist
     })
   } catch (e) {
-    filesItems.forEach(it => { it.sendStatus = 'error'; it.sendError = e.message })
+    toSend.forEach(it => { it.sendStatus = 'error'; it.sendError = e.message })
   }
   filesFinishing = false
   render()

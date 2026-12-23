@@ -1,17 +1,17 @@
 {
   "name": "radiostation-import-studio",
-  "version": "1.15.13",
+  "version": "1.16.0",
   "description": "RadioStation Import Studio — import CD vers RadioStation, application autonome",
   "author": "RadioStation",
   "scripts": {
     "start": "node main.js",
     "build:mac": "./scripts/build-mac-native.sh arm64",
     "build:win": "pwsh ./scripts/build-win-native.ps1",
-    "build:linux": "./scripts/build-linux-native.sh x64"
+    "build:linux": "./scripts/build-linux-native.sh x64",
+    "test": "./tests/run-all.sh"
   },
   "dependencies": {
     "ffmpeg-static": "^5.2.0",
-    "ffprobe-static": "^3.1.0",
-    "onnxruntime-node": "^1.27.0"
+    "onnxruntime-node": "^1.31.1"
   }
 }

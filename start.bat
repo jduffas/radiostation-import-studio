@@ -10,12 +10,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-where ffmpeg >nul 2>&1
-if errorlevel 1 (
-    echo ffmpeg n'est pas installe ou pas dans le PATH.
-    echo Telechargez-le sur https://ffmpeg.org/download.html
-    pause
-    exit /b 1
+if not exist node_modules (
+    call npm ci --omit=dev || (pause & exit /b 1)
 )
 
 echo RadioStation Import Studio - demarrage...

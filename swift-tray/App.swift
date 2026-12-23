@@ -35,6 +35,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         startNodeServer()
+        buildMainMenu()
         buildStatusItem()
         sendStartupNotification()
 
@@ -62,6 +63,43 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         updatePollTimer?.invalidate()
         nodeProcess?.terminate()
         nodeProcess?.waitUntilExit() // laisse le temps au process de libérer le port 19847
+    }
+
+    // Clic sur l'icône de l'app alors qu'elle tourne déjà : sans fenêtre ni icône Dock, rien ne
+    // se passait et l'app semblait ne pas démarrer.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openImportWindow()
+        return true
+    }
+
+    // MARK: — Menu principal (invisible en mode .accessory, mais il porte les raccourcis)
+
+    // Sans menu Édition, ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z ne font rien dans les champs de la webview.
+    private func buildMainMenu() {
+        let main = NSMenu()
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Fenêtre")
+        windowMenu.addItem(withTitle: "Fermer", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Réduire", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = windowMenu
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Édition")
+        editMenu.addItem(withTitle: "Annuler", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Rétablir", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Couper", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copier", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Coller", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Tout sélectionner", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+
+        // Le premier élément est toujours traité par macOS comme le menu de l'application
+        main.addItem(NSMenuItem())
+        main.addItem(editItem)
+        main.addItem(windowItem)
+        NSApp.mainMenu = main
     }
 
     // MARK: — Barre de menu système
@@ -92,7 +130,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         serverItem.isEnabled = false
         menu.addItem(serverItem)
 
-        let versionItem = NSMenuItem(title: "Version \(fetchAppVersion())", action: nil, keyEquivalent: "")
+        let versionItem = NSMenuItem(title: "Version \(appVersion)", action: nil, keyEquivalent: "")
         versionItem.isEnabled = false
         menu.addItem(versionItem)
 
@@ -176,7 +214,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
 
     // MARK: — Vérification de mise à jour (GET /update-check, cf. main.js)
 
-    private static let statusURL = URL(string: "http://127.0.0.1:19847/status")!
     private static let updateCheckURL = URL(string: "http://127.0.0.1:19847/update-check")!
 
     private struct UpdateCheckResult {
@@ -185,26 +222,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         let updateAvailable: Bool
     }
 
-    /// Lecture synchrone de la version installée — best-effort, même pattern que les autres
-    /// lectures au tout premier affichage du menu (le serveur node vient de démarrer, course
-    /// possible), cf. ancien fetchVocalAnalysisEnabled (retiré, logique migrée vers local-ui).
-    private func fetchAppVersion() -> String {
-        for attempt in 0..<3 {
-            if attempt > 0 { Thread.sleep(forTimeInterval: 0.2) }
-            let semaphore = DispatchSemaphore(value: 0)
-            var result: String?
-            var request = URLRequest(url: Self.statusURL)
-            request.timeoutInterval = 0.5
-            URLSession.shared.dataTask(with: request) { data, _, _ in
-                if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    result = json["version"] as? String
-                }
-                semaphore.signal()
-            }.resume()
-            _ = semaphore.wait(timeout: .now() + 0.6)
-            if let result { return result }
-        }
-        return "?"
+    /// Version du bundle (écrite dans Info.plist par build-mac-native.sh). Avant : lecture
+    /// bloquante de /status au lancement, qui figeait l'app et affichait souvent « Version ? ».
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
     }
 
     private func fetchUpdateCheck(force: Bool, completion: @escaping (UpdateCheckResult?) -> Void) {
@@ -370,6 +391,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
                 completionHandler(nil)
             }
         }
+    }
+
+    // Même famille : sans ces deux méthodes, WKWebView ignore alert() et répond toujours « non »
+    // à confirm(), sans rien afficher.
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.runModal()
+        completionHandler()
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Annuler")
+        completionHandler(alert.runModal() == .alertFirstButtonReturn)
     }
 
     @objc private func toggleLoginItem(_ sender: NSMenuItem) {

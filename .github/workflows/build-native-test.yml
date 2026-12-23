@@ -1,6 +1,6 @@
-name: Build natif (test manuel, non lié aux releases)
+name: Build natif (test, non lié aux releases)
 
-# Manuel uniquement — ne se déclenche jamais sur un tag/push, contrairement à release.yml.
+# Manuel, ou en poussant une branche build-test/* — jamais sur un tag, contrairement à release.yml.
 # But : valider que scripts/build-{mac,win,linux}-native.* et les 3 trays (Swift/C#/Python)
 # compilent et tournent réellement en CI avant de remplacer electron-builder dans release.yml
 # (docs/PLAN-CD-RIPPER-NATIF.md, Phase 1, repo principal). Swift et C# n'ont jamais été compilés
@@ -8,6 +8,8 @@ name: Build natif (test manuel, non lié aux releases)
 # à inspecter manuellement, jamais publiés en release.
 on:
   workflow_dispatch:
+  push:
+    branches: ['build-test/**']
 
 jobs:
   build-mac-native:
@@ -17,7 +19,7 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
 
       - name: Build macOS natif (non signé)
@@ -38,12 +40,12 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       - name: Installer NSIS (makensis)
         run: choco install nsis -y --no-progress
@@ -65,7 +67,7 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
 
       - name: Build Linux natif

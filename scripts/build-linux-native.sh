@@ -18,7 +18,7 @@ case "$HOST_ARCH" in
     armv7l|armv6l) APPIMAGETOOL_ARCH="armhf" ;;
     *) echo "ERREUR : architecture hôte non gérée par appimagetool ($HOST_ARCH)"; exit 1 ;;
 esac
-NODE_VERSION="22.11.0"
+NODE_VERSION="24.24.0"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$SCRIPT_DIR/.."
@@ -113,16 +113,13 @@ if [ -d "$ORT_BIN" ]; then
   echo "  onnxruntime élagué : $(du -sh "$ORT_BIN" | cut -f1) (linux/$NODE_ARCH)"
 fi
 
-# ── 4b. Extraction binaires ffmpeg/ffprobe + shims minimalistes ───────────────
-echo "→ Extraction binaires ffmpeg/ffprobe (linux-${NODE_ARCH})..."
+# ── 4b. Extraction binaire ffmpeg + shims minimalistes ───────────────
+echo "→ Extraction binaire ffmpeg (linux-${NODE_ARCH})..."
 MODS="$APPDIR/bundle/node_modules"
 echo "  node_modules avant : $(du -sh "$MODS" | cut -f1)"
 
 FFMPEG_BIN=$(cd "$ROOT_DIR" && node -e \
   "try{process.stdout.write(require('ffmpeg-static'))}catch(e){}" 2>/dev/null)
-FFPROBE_BIN=$(cd "$ROOT_DIR" && node -e \
-  "try{process.stdout.write(require('ffprobe-static').path)}catch(e){}" 2>/dev/null)
-
 mkdir -p "$MODS/_bins"
 if [ -f "$FFMPEG_BIN" ]; then
   cp "$FFMPEG_BIN"  "$MODS/_bins/ffmpeg" && chmod +x "$MODS/_bins/ffmpeg"
@@ -130,15 +127,7 @@ if [ -f "$FFMPEG_BIN" ]; then
 else
   echo "  ATTENTION : binaire ffmpeg non trouvé"
 fi
-if [ -f "$FFPROBE_BIN" ]; then
-  cp "$FFPROBE_BIN" "$MODS/_bins/ffprobe" && chmod +x "$MODS/_bins/ffprobe"
-  echo "  ffprobe : $FFPROBE_BIN → _bins/ffprobe"
-else
-  echo "  ATTENTION : binaire ffprobe non trouvé"
-fi
-
-rm -rf "$MODS/@ffmpeg-static" "$MODS/@ffprobe-static"
-rm -rf "$MODS/ffmpeg-static"  "$MODS/ffprobe-static"
+rm -rf "$MODS/ffmpeg-static"
 
 mkdir -p "$MODS/ffmpeg-static"
 cat > "$MODS/ffmpeg-static/index.js" << 'SHIM'
@@ -147,14 +136,6 @@ module.exports = path.join(__dirname, '..', '_bins', 'ffmpeg');
 SHIM
 printf '{"name":"ffmpeg-static","version":"5.2.0","main":"index.js"}\n' \
   > "$MODS/ffmpeg-static/package.json"
-
-mkdir -p "$MODS/ffprobe-static"
-cat > "$MODS/ffprobe-static/index.js" << 'SHIM'
-const path = require('path');
-module.exports = { path: path.join(__dirname, '..', '_bins', 'ffprobe') };
-SHIM
-printf '{"name":"ffprobe-static","version":"3.1.0","main":"index.js"}\n' \
-  > "$MODS/ffprobe-static/package.json"
 
 echo "  node_modules après  : $(du -sh "$MODS" | cut -f1)"
 

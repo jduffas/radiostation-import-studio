@@ -6,9 +6,9 @@ set -euo pipefail
 
 ARCH="${1:-arm64}"
 NODE_ARCH=$([ "$ARCH" = "arm64" ] && echo "arm64" || echo "x64")
-SWIFT_TARGET=$([ "$ARCH" = "arm64" ] && echo "arm64-apple-macos12.0" || echo "x86_64-apple-macos12.0")
+SWIFT_TARGET=$([ "$ARCH" = "arm64" ] && echo "arm64-apple-macos13.5" || echo "x86_64-apple-macos13.5")
 
-NODE_VERSION="22.11.0"
+NODE_VERSION="24.24.0"
 APP_NAME="RadioStation Import Studio"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -72,7 +72,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>13.5</string>
     <key>NSHumanReadableCopyright</key>
     <string>RadioStation</string>
     <key>CFBundleURLTypes</key>
@@ -118,24 +118,15 @@ if [ -d "$ORT_BIN" ]; then
   echo "  onnxruntime élagué : $(du -sh "$ORT_BIN" | cut -f1) (darwin/$NODE_ARCH)"
 fi
 
-# ── 5b. Extraction binaires ffmpeg/ffprobe + shims minimalistes ───────────────
-echo "→ Extraction binaires ffmpeg/ffprobe (darwin-${NODE_ARCH})..."
+# ── 5b. Extraction binaire ffmpeg + shims minimalistes ───────────────
+echo "→ Extraction binaire ffmpeg (darwin-${NODE_ARCH})..."
 MODS="$APP_BUNDLE/Contents/Resources/node_modules"
 echo "  node_modules avant : $(du -sh "$MODS" | cut -f1)"
 
-# Trouver les vrais binaires via node (depuis ROOT_DIR où npm ci vient de tourner)
+# Trouver le vrai binaire via node (depuis ROOT_DIR où npm ci vient de tourner)
 FFMPEG_BIN=$(cd "$ROOT_DIR" && node -e \
   "try{process.stdout.write(require('ffmpeg-static'))}catch(e){}" 2>/dev/null)
-FFPROBE_BIN=$(cd "$ROOT_DIR" && node -e \
-  "try{process.stdout.write(require('ffprobe-static').path)}catch(e){}" 2>/dev/null)
-
-# ffprobe-static@3.x ne fournit que x64 sur darwin — forcer arm64 si disponible
-if [ "$ARCH" = "arm64" ]; then
-  ARM64_FFPROBE="$ROOT_DIR/node_modules/ffprobe-static/bin/darwin/arm64/ffprobe"
-  [ -f "$ARM64_FFPROBE" ] && FFPROBE_BIN="$ARM64_FFPROBE"
-fi
-
-# Copier les binaires dans _bins/
+# Copier le binaire dans _bins/
 mkdir -p "$MODS/_bins"
 if [ -f "$FFMPEG_BIN" ]; then
   cp "$FFMPEG_BIN"  "$MODS/_bins/ffmpeg" && chmod +x "$MODS/_bins/ffmpeg"
@@ -143,16 +134,8 @@ if [ -f "$FFMPEG_BIN" ]; then
 else
   echo "  ATTENTION : binaire ffmpeg non trouvé (ffmpeg système sera utilisé)"
 fi
-if [ -f "$FFPROBE_BIN" ]; then
-  cp "$FFPROBE_BIN" "$MODS/_bins/ffprobe" && chmod +x "$MODS/_bins/ffprobe"
-  echo "  ffprobe : $FFPROBE_BIN → _bins/ffprobe"
-else
-  echo "  ATTENTION : binaire ffprobe non trouvé (ffprobe système sera utilisé)"
-fi
-
-# Supprimer les packages ffmpeg/ffprobe (avec tous leurs gros binaires multiplateforme)
-rm -rf "$MODS/@ffmpeg-static" "$MODS/@ffprobe-static"
-rm -rf "$MODS/ffmpeg-static"  "$MODS/ffprobe-static"
+# Supprimer le package ffmpeg (avec tous leurs gros binaires multiplateforme)
+rm -rf "$MODS/ffmpeg-static"
 
 # Shim ffmpeg-static — retourne le chemin du binaire bundlé
 mkdir -p "$MODS/ffmpeg-static"
@@ -163,16 +146,17 @@ SHIM
 printf '{"name":"ffmpeg-static","version":"5.2.0","main":"index.js"}\n' \
   > "$MODS/ffmpeg-static/package.json"
 
-# Shim ffprobe-static — retourne { path: ... }
-mkdir -p "$MODS/ffprobe-static"
-cat > "$MODS/ffprobe-static/index.js" << 'SHIM'
-const path = require('path');
-module.exports = { path: path.join(__dirname, '..', '_bins', 'ffprobe') };
-SHIM
-printf '{"name":"ffprobe-static","version":"3.1.0","main":"index.js"}\n' \
-  > "$MODS/ffprobe-static/package.json"
-
 echo "  node_modules après  : $(du -sh "$MODS" | cut -f1)"
+
+# Garde-fou : un binaire d'une autre architecture ne se voit pas au build, seulement chez
+# l'utilisateur (cas réel : ffprobe x86_64 livré dans l'app arm64).
+WANT_ARCH=$([ "$ARCH" = "arm64" ] && echo "arm64" || echo "x86_64")
+while IFS= read -r -d '' BIN; do
+  if ! lipo -archs "$BIN" | grep -qw "$WANT_ARCH"; then
+    echo "ERREUR : $BIN n'est pas en $WANT_ARCH ($(lipo -archs "$BIN"))"; exit 1
+  fi
+done < <(find "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/node" "$MODS/_bins" -type f -print0; \
+         find "$MODS" -type f \( -name '*.node' -o -name '*.dylib' \) -print0)
 
 # ── 6. Signature ───────────────────────────────────────────────────────────────
 if [ "${APPLE_CERT_AVAILABLE:-false}" = "true" ]; then
@@ -191,8 +175,8 @@ if [ "${APPLE_CERT_AVAILABLE:-false}" = "true" ]; then
   fi
   echo "  Identité : $SIGNING_IDENTITY"
   CSFLAGS="--force --options runtime --timestamp --sign $SIGNING_IDENTITY"
-  # ffmpeg et ffprobe : binaires tiers, --deep ne les atteint pas (trop profond dans node_modules)
-  for BIN in "$MODS/_bins/ffmpeg" "$MODS/_bins/ffprobe"; do
+  # ffmpeg : binaire tiers, --deep ne l'atteint pas (trop profond dans node_modules)
+  for BIN in "$MODS/_bins/ffmpeg"; do
     [ -f "$BIN" ] && codesign $CSFLAGS "$BIN" && echo "  signé : $BIN"
   done
   # Tout autre binaire natif dans node_modules (ex. onnxruntime-node : .dylib + .node) : --deep

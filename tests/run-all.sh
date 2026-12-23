@@ -1,18 +1,27 @@
 #!/bin/bash
-# Lance toute la suite de tests d'Import Studio.
-# Prérequis : node >= 18, ffmpeg/ffprobe (fixtures), et pour ui-tests.js un module
-# playwright accessible (NODE_PATH=... ou PLAYWRIGHT_MODULE=/chemin/vers/playwright).
+# Lance toute la suite de tests d'Import Studio (en parallèle : ports et dossiers distincts).
+# Prérequis : node >= 22, ffmpeg (fixtures), et pour les tests d'interface un module playwright
+# accessible (NODE_PATH=... ou PLAYWRIGHT_MODULE=/chemin/vers/playwright).
+# REQUIRE_UI=1 : échoue si playwright manque, au lieu de sauter ces tests (CI).
 set -e
 cd "$(dirname "$0")"
 ./generate-fixtures.sh
-node unit-tests.js
-node http-tests.js
-node vocal-analysis-tests.js
+SUITES="unit-tests http-tests vocal-analysis-tests"
 if node -e "require(process.env.PLAYWRIGHT_MODULE || 'playwright')" 2>/dev/null; then
-  node ui-tests.js
-  node zoom-tests.js
-  node normalize-auto-check.js
+  SUITES="$SUITES ui-tests zoom-tests normalize-auto-check cd-flow-tests"
+elif [ -n "$REQUIRE_UI" ]; then
+  echo "playwright introuvable"; exit 1
 else
-  echo "(ui-tests.js/zoom-tests.js/normalize-auto-check.js sautés : playwright introuvable — NODE_PATH ou PLAYWRIGHT_MODULE requis)"
+  echo "(tests d'interface sautés : playwright introuvable — NODE_PATH ou PLAYWRIGHT_MODULE requis)"
 fi
-echo "SUITE COMPLÈTE OK"
+mkdir -p .tmp/logs
+PIDS=()
+for s in $SUITES; do node "$s.js" > ".tmp/logs/$s.log" 2>&1 & PIDS+=($!); done
+FAILED=0; i=0
+for s in $SUITES; do
+  if wait "${PIDS[$i]}"; then echo "OK     $s — $(grep -E ' ok, ' ".tmp/logs/$s.log" | tail -1)"
+  else FAILED=1; echo "ÉCHEC  $s"; grep -vE '^  ok' ".tmp/logs/$s.log" | tail -30; fi
+  i=$((i+1))
+done
+[ $FAILED = 0 ] && echo "SUITE COMPLÈTE OK"
+exit $FAILED

@@ -283,18 +283,50 @@ async function j(url, opts) {
   for (let i = 0; i < 40; i++) { await sleep(500); ripSt = (await j(`${BASE}/rip/status`)).body; if (ripSt.status === 'error' || ripSt.status === 'trimming') break; }
   check('/rip sans CD → status error explicite', ripSt.status === 'error' && /disque/i.test(ripSt.error || ''), JSON.stringify(ripSt));
 
-  // double POST /rip très rapprochés : le 2e doit être refusé (409) — course connue ?
+  // double POST /rip très rapprochés : le 2e doit être refusé (409)
   await sleep(200);
   const [r1, r2] = await Promise.all([
     j(`${BASE}/rip`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
     j(`${BASE}/rip`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
   ]);
   const codes = [r1.status, r2.status].sort().join(',');
-  check('[connu] double POST /rip simultané: un seul accepté ?', codes === '200,409', codes);
+  check('double POST /rip simultané: un seul accepté', codes === '200,409', codes);
 
   // ── /update-check (réseau GitHub réel — informatif) ──
   s = await j(`${BASE}/update-check`);
   check('/update-check répond', s.status === 200 && 'update_available' in s.body, JSON.stringify(s.body));
+
+  // ══ Non-régression (déc. 2026) ══
+  for (let k = 0; k < 40 && ['detecting', 'ripping'].includes((await j(`${BASE}/rip/status`)).body.status); k++) await sleep(200);
+  s = await j(`${BASE}/rip/status`);
+  check('rip en échec → pas de « réessayer l\'envoi »', s.body.status === 'error' && s.body.canRetryUpload === false, JSON.stringify(s.body));
+  s = await j(`${BASE}/rip/retry-upload`, { method: 'POST' });
+  check('/rip/retry-upload sans piste → 409', s.status === 409);
+  s = await j(`${BASE}/rip/reset`, { method: 'POST' });
+  const afterReset = await j(`${BASE}/rip/status`);
+  check('/rip/reset → retour à idle', s.status === 200 && afterReset.body.status === 'idle', JSON.stringify(afterReset.body));
+
+  // Requêtes malformées : le serveur doit survivre (il s'arrêtait)
+  const raw = (reqPath, headers = {}) => new Promise(resolve => {
+    require('node:http').get({ host: '127.0.0.1', port: PORT, path: reqPath, headers }, res => { res.resume(); resolve(res.statusCode); }).on('error', e => resolve(e.code));
+  });
+  check('URL « // » → 404', await raw('//') === 404);
+  check('Host étranger → 403', await raw('/settings', { Host: 'evil.example' }) === 403);
+  for (const body of ['null', '[]', '{cassé', '']) {
+    s = await j(`${BASE}/files/detect-cue`, { method: 'POST', body });
+    check(`corps ${JSON.stringify(body)} → 404 propre`, s.status === 404, String(s.status));
+  }
+  check('serveur toujours vivant', (await raw('/settings')) === 200);
+  check('settings.json lisible par son seul propriétaire',
+    process.platform === 'win32' || (fs.statSync(path.join(HOME, '.radiostation-import-studio', 'settings.json')).mode & 0o077) === 0);
+
+  // Titre avec guillemets : nom de fichier complet côté backend
+  s = await j(`${BASE}/files/upload`, { method: 'POST', body: mkFd('x.wav', wavBuf) });
+  await j(`${STUB}/_mode`, { method: 'POST', body: '{"mode":"ok"}' });
+  await j(`${STUB}/_reset`, { method: 'POST', body: '{}' });
+  await j(`${BASE}/files/finish`, { method: 'POST', body: JSON.stringify({ items: [{ file_id: s.body.file_id, title: '"Heroes" – été' }] }) });
+  const lastUp = (await j(`${STUB}/_last`)).body[0];
+  check('titre avec guillemets → extension conservée', /\.wav$/.test(lastUp?.filenames?.[0] || ''), JSON.stringify(lastUp?.filenames));
 
   // ── 404 générique ──
   s = await j(`${BASE}/nimporte-quoi`);
@@ -303,5 +335,5 @@ async function j(url, opts) {
   console.log(`\nHTTP: ${pass} ok, ${fail} échec(s)`);
   if (failures.length) console.log('Échecs: ' + failures.join(' | '));
   cleanup();
-  process.exit(0);
+  process.exit(fail ? 1 : 0);
 })().catch(e => { console.error('ERREUR FATALE', e); process.exit(2); });

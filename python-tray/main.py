@@ -64,6 +64,7 @@ def make_icon() -> Image.Image:
 
 _node_proc: "subprocess.Popen | None" = None
 _proc_start: float = 0.0
+_quitting = False  # empêche le watchdog de relancer node pendant la fermeture
 
 
 def _resolve_node() -> "str | None":
@@ -111,8 +112,10 @@ def _start_node_server():
     # Surveillance — redémarrage auto si crash après > 5s
     def _watch():
         _node_proc.wait()
-        if time.monotonic() - _proc_start > 5:
-            time.sleep(2)
+        if _quitting or time.monotonic() - _proc_start <= 5:
+            return
+        time.sleep(2)
+        if not _quitting:
             _start_node_server()
 
     threading.Thread(target=_watch, daemon=True).start()
@@ -132,13 +135,15 @@ def _is_login_enabled() -> bool:
 def _set_login_item(enabled: bool):
     path = _autostart_path()
     if enabled:
-        exe = str(Path(sys.executable).resolve())
+        # Dans une AppImage, sys.executable pointe vers /tmp/.mount_XXXX, qui change à chaque
+        # lancement : l'entrée d'autostart était morte dès le redémarrage suivant.
+        exe = os.environ.get("APPIMAGE") or str(Path(sys.executable).resolve())
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             f"[Desktop Entry]\n"
             f"Type=Application\n"
             f"Name={APP_NAME}\n"
-            f"Exec={exe}\n"
+            f'Exec="{exe}"\n'
             f"Hidden=false\n"
             f"NoDisplay=false\n"
             f"X-GNOME-Autostart-enabled=true\n"
@@ -454,8 +459,14 @@ def _trigger_update(icon, item):
 
 
 def _quit_app(icon, item):
+    global _quitting
+    _quitting = True
     if _node_proc:
         _node_proc.terminate()
+        try:
+            _node_proc.wait(timeout=5)  # libère le port 19847 avant une éventuelle relance
+        except subprocess.TimeoutExpired:
+            _node_proc.kill()
     icon.stop()
 
 

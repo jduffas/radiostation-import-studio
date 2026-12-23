@@ -15,7 +15,7 @@ const STUB_PORT = 8903;
 const BASE = `http://127.0.0.1:${PORT}`;
 const STUB = `http://127.0.0.1:${STUB_PORT}`;
 const HOME = path.join(SCRATCH, '.tmp', 'home-zoom');
-const TMP = path.join(SCRATCH, '.tmp', 'tmp');
+const TMP = path.join(SCRATCH, '.tmp', 'tmp-zoom');
 const DUR = 10; // durée du fichier de test (s)
 
 let pass = 0, fail = 0;

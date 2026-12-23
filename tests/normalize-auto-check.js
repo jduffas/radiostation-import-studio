@@ -14,8 +14,8 @@ const path = require('node:path');
 
 const SCRATCH = __dirname;
 const APP_DIR = path.resolve(__dirname, '..');
-const PORT = 19949;
-const STUB_PORT = 8903;
+const PORT = 19950;
+const STUB_PORT = 8904;
 const BASE = `http://127.0.0.1:${PORT}`;
 const STUB = `http://127.0.0.1:${STUB_PORT}`;
 const HOME = path.join(SCRATCH, '.tmp', 'home-normalize-auto');

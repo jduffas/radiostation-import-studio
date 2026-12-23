@@ -57,7 +57,7 @@ http.createServer(async (req, res) => {
     const fileCount = (txt.match(/name="files"/g) || []).length;
     const metaMatch = txt.match(/name="metadata"\r\n\r\n([\s\S]*?)\r\n--/);
     let metadata = null;
-    try { metadata = JSON.parse(metaMatch[1]); } catch { /* ignore */ }
+    try { metadata = JSON.parse(Buffer.from(metaMatch[1], 'latin1').toString('utf8')); } catch { /* ignore */ }
     const filenames = [...txt.matchAll(/name="files"; filename="([^"]*)"/g)].map(m => m[1]);
     received.push({
       url: req.url,

@@ -4,7 +4,7 @@
 param()
 $ErrorActionPreference = "Stop"
 
-$NodeVersion = "22.11.0"
+$NodeVersion = "24.24.0"
 $ScriptDir   = $PSScriptRoot
 $RootDir     = Split-Path $ScriptDir -Parent
 $DistDir     = Join-Path $RootDir "dist-native"
@@ -18,7 +18,7 @@ New-Item -ItemType Directory -Path $WinDir | Out-Null
 New-Item -ItemType Directory -Path $DistDir -ErrorAction SilentlyContinue | Out-Null
 
 # ── 1. Compilation C# ─────────────────────────────────────────────────────────
-Write-Host "→ Compilation C# .NET 8..."
+Write-Host "→ Compilation C# .NET 10..."
 $CsprojPath = Join-Path $RootDir "csharp-tray\RadioStationImportStudio.csproj"
 dotnet publish $CsprojPath `
     -c Release `
@@ -59,35 +59,24 @@ if (Test-Path $OrtBin) {
     Write-Host "  onnxruntime élagué (win32/x64)"
 }
 
-# ── 3b. Extraction binaires ffmpeg/ffprobe + shims minimalistes ───────────────
-Write-Host "→ Extraction binaires ffmpeg/ffprobe (win32-x64)..."
+# ── 3b. Extraction binaire ffmpeg + shims minimalistes ───────────────
+Write-Host "→ Extraction binaire ffmpeg (win32-x64)..."
 $Mods = Join-Path $WinDir "node_modules"
 
 $FfmpegBin  = & node -e "try{process.stdout.write(require('ffmpeg-static'))}catch(e){}" 2>$null
-$FfprobeBin = & node -e "try{process.stdout.write(require('ffprobe-static').path)}catch(e){}" 2>$null
 
 New-Item -ItemType Directory -Path "$Mods\_bins" -Force | Out-Null
 if ($FfmpegBin -and (Test-Path $FfmpegBin)) {
     Copy-Item $FfmpegBin -Destination "$Mods\_bins\ffmpeg.exe"
     Write-Host "  ffmpeg  : $FfmpegBin -> _bins\ffmpeg.exe"
 } else { Write-Host "  ATTENTION : binaire ffmpeg non trouvé" }
-if ($FfprobeBin -and (Test-Path $FfprobeBin)) {
-    Copy-Item $FfprobeBin -Destination "$Mods\_bins\ffprobe.exe"
-    Write-Host "  ffprobe : $FfprobeBin -> _bins\ffprobe.exe"
-} else { Write-Host "  ATTENTION : binaire ffprobe non trouvé" }
-
 Remove-Item "$Mods\@ffmpeg-static"  -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item "$Mods\@ffprobe-static" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "$Mods\ffmpeg-static"   -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item "$Mods\ffprobe-static"  -Recurse -Force -ErrorAction SilentlyContinue
 
 New-Item -ItemType Directory -Path "$Mods\ffmpeg-static"  -Force | Out-Null
-New-Item -ItemType Directory -Path "$Mods\ffprobe-static" -Force | Out-Null
 
 Set-Content "$Mods\ffmpeg-static\index.js"  "const path = require('path'); module.exports = path.join(__dirname, '..', '_bins', 'ffmpeg.exe');"
 Set-Content "$Mods\ffmpeg-static\package.json"  '{"name":"ffmpeg-static","version":"5.2.0","main":"index.js"}'
-Set-Content "$Mods\ffprobe-static\index.js" "const path = require('path'); module.exports = { path: path.join(__dirname, '..', '_bins', 'ffprobe.exe') };"
-Set-Content "$Mods\ffprobe-static\package.json" '{"name":"ffprobe-static","version":"3.1.0","main":"index.js"}'
 
 # ── 3c. Bootstrapper WebView2 (Evergreen, officiel Microsoft) ─────────────────
 # Le runtime WebView2 (moteur Chromium de la fenêtre d'import CD, csharp-tray/Program.cs)
