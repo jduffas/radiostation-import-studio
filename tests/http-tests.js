@@ -45,10 +45,15 @@ async function j(url, opts) {
   fs.rmSync(path.join(TMP, 'radiostation-import-studio'), { recursive: true, force: true });
 
   const stub = spawn('node', [path.join(SCRATCH, 'stub-backend.js')], { stdio: 'inherit', env: { ...process.env, STUB_PORT: String(STUB_PORT) } });
+  // Linux : faux lecteur vide (cdparanoia absent des machines de CI), assez lent pour que les
+  // deux /rip simultanés se chevauchent
+  const BIN = path.join(TMP, 'bin');
+  fs.mkdirSync(BIN, { recursive: true });
+  fs.writeFileSync(path.join(BIN, 'cdparanoia'), '#!/bin/sh\nsleep 1\necho "Unable to open disc" >&2\nexit 1\n', { mode: 0o755 });
   const srv = spawn('node', ['main.js'], {
     cwd: APP_DIR,
     stdio: ['ignore', 'inherit', 'inherit'],
-    env: { ...process.env, PORT: String(PORT), HOME, TMPDIR: TMP },
+    env: { ...process.env, PORT: String(PORT), HOME, TMPDIR: TMP, PATH: `${BIN}:${process.env.PATH}` },
   });
   const cleanup = () => { try { srv.kill(); } catch {} try { stub.kill(); } catch {} };
   process.on('exit', cleanup);
