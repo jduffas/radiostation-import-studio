@@ -1054,9 +1054,9 @@ function backendRequest(backendUrl, authToken, method, backendPath, { body, head
         try { parsed = JSON.parse(d); } catch { /* réponse non JSON */ }
         if (res.statusCode >= 200 && res.statusCode < 300 && parsed !== null) return resolve(parsed);
         const detail = parsed?.detail;
-        reject(new Error(detail
+        reject(Object.assign(new Error(detail
           ? (typeof detail === 'string' ? detail : JSON.stringify(detail)) // 422 FastAPI = tableau
-          : `HTTP ${res.statusCode}: ${d.slice(0, 200)}`));
+          : `HTTP ${res.statusCode}: ${d.slice(0, 200)}`), { status: res.statusCode }));
       });
     });
     req.on('error', reject);
@@ -1066,7 +1066,69 @@ function backendRequest(backendUrl, authToken, method, backendPath, { body, head
   });
 }
 
-function uploadToBackend(backendUrl, authToken, files, metaArr) {
+// Titres déjà reçus par la station lors d'un envoi interrompu : clé (station, fichier, taille,
+// date, fiche) → { file_id, metadata }. Un nouvel essai n'envoie que les manquants.
+const _sentTracks = new Map();
+const UPLOAD_RETRY_MS = (process.env.UPLOAD_RETRY_MS || '2000,5000,10000').split(',').map(Number);
+
+function sentKey(backendUrl, file, meta) {
+  const st = fs.statSync(file.filePath);
+  return JSON.stringify([backendUrl, file.filePath, st.size, st.mtimeMs, file.name, meta]);
+}
+
+// La station garde les titres reçus en mémoire : redémarrée entre-temps, elle les a oubliés et
+// l'import échouerait (« Fichier non trouvé ») alors que nos fichiers seraient déjà effacés.
+async function stationStillHas(backendUrl, authToken, fileId) {
+  try {
+    await backendRequest(backendUrl, authToken, 'POST', `/api/importer/lookup/${encodeURIComponent(fileId)}`, { timeout: 60000 });
+    return true;
+  } catch (e) {
+    if (e.status === 404 || e.status === 500) return false; // dans le doute, tout renvoyer
+    throw e;
+  }
+}
+
+async function uploadTrack(backendUrl, authToken, file, meta) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const sent = (await uploadRequest(backendUrl, authToken, [file], [meta])).files?.[0];
+      if (!sent?.file_id) throw Object.assign(new Error(sent?.error || 'Réponse de la station illisible'), { status: 422 });
+      return sent;
+    } catch (e) {
+      const transient = !e.status || [502, 503, 504, 520, 522, 524].includes(e.status);
+      if (!transient || attempt >= UPLOAD_RETRY_MS.length) throw e;
+      await sleep(UPLOAD_RETRY_MS[attempt]);
+    }
+  }
+}
+
+// Un titre par requête : à distance, Cloudflare refuse plus de 100 Mo d'un coup, et une coupure ne
+// fait perdre qu'un titre. Même réponse qu'avant ({ files }, dans l'ordre) ; lève si un titre manque,
+// donc l'appelant n'efface jamais un fichier pas encore reçu.
+async function uploadToBackend(backendUrl, authToken, files, metaArr, onTrack = () => {}) {
+  const keys = files.map((f, i) => sentKey(backendUrl, f, metaArr[i]));
+  const already = keys.filter(k => _sentTracks.has(k));
+  if (already.length && !await stationStillHas(backendUrl, authToken, _sentTracks.get(already[0]).file_id)) {
+    already.forEach(k => _sentTracks.delete(k));
+  }
+  const result = [];
+  for (const [i, file] of files.entries()) {
+    onTrack(i, files.length);
+    if (!_sentTracks.has(keys[i])) {
+      try {
+        _sentTracks.set(keys[i], await uploadTrack(backendUrl, authToken, file, metaArr[i]));
+      } catch (e) {
+        throw files.length > 1
+          ? Object.assign(new Error(`Titre ${i + 1} sur ${files.length} : ${e.message}`), { status: e.status }) : e;
+      }
+    }
+    result.push(_sentTracks.get(keys[i]));
+  }
+  keys.forEach(k => _sentTracks.delete(k));
+  return { files: result };
+}
+
+function uploadRequest(backendUrl, authToken, files, metaArr) {
   const mp = buildMultipart(files, JSON.stringify(metaArr));
   return backendRequest(backendUrl, authToken, 'POST', '/api/importer/upload-with-metadata', {
     body: mp.stream(),
@@ -1719,7 +1781,8 @@ async function finishRip() {
     const upResult = await uploadToBackend(
       backendUrl, authToken,
       files.map(f => ({ name: f.name, filePath: f.filePath })),
-      metaArr
+      metaArr,
+      (i, total) => { ripState.currentTrack = i + 1; ripState.progress = 90 + Math.floor((i / total) * 10); }
     );
 
     ripState.fileIds = (upResult.files || []).map(f => f.file_id).filter(Boolean);
@@ -2155,7 +2218,7 @@ async function handleRequest(req, res) {
     return;
   }
 
-  // Upload groupé vers le backend distant (originaux ou convertis/coupés) — même mécanisme
+  // Envoi vers le backend distant, un titre par requête (originaux ou convertis/coupés) — même mécanisme
   // que finishRip() côté CD (uploadToBackend), déclenché une fois que l'utilisateur a validé
   // la coupe/cue de tous les fichiers sélectionnés. Les file_id retournés sont ensuite
   // consommés un par un via /import (proxy déjà générique, inchangé par Phase 4).

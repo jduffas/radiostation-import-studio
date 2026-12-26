@@ -110,8 +110,8 @@ esac
   await page.click('#btn-retry-upload');
   await page.waitForSelector('#btn-send-all', { timeout: 15000 });
   await shot('envoi');
-  const up = (await get(`${STUB}/_last`)).filter(r => r.fileCount).pop();
-  check('métadonnées saisies transmises', up.metadata[0].title === '"Heroes"' && up.metadata[1].title === 'Été', JSON.stringify(up.metadata));
+  const ups = (await get(`${STUB}/_last`)).filter(r => r.fileCount && r.mode === 'ok');
+  check('un envoi par piste, métadonnées saisies transmises', ups.length === 2 && ups[0].metadata[0].title === '"Heroes"' && ups[1].metadata[0].title === 'Été', JSON.stringify(ups.map(u => u.metadata)));
   await page.click('#btn-send-all');
   await page.waitForSelector('#btn-new-cd', { timeout: 15000 });
   // Piste 1 baissée de 3 dB dans l'éditeur → remesurée ; piste 2 telle quelle (-14 LUFS)

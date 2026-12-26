@@ -4,7 +4,9 @@
 const http = require('node:http');
 
 const PORT = parseInt(process.env.STUB_PORT || '8901', 10);
-let mode = 'ok';
+let mode = 'ok';          // ok | fail | fail-from-2 (2e titre refusé) | drop-once (coupe la liaison une fois)
+let counter = 0;
+let known = new Set();     // titres reçus, oubliés par /_restart (la station les garde en mémoire)
 const received = [];
 
 function readBody(req) {
@@ -26,6 +28,10 @@ http.createServer(async (req, res) => {
     const body = await readBody(req);
     mode = JSON.parse(body.toString()).mode;
     return send(200, { mode });
+  }
+  if (req.method === 'POST' && req.url === '/_restart') {
+    known = new Set();
+    return send(200, { ok: true });
   }
   if (req.method === 'GET' && req.url === '/_last') {
     return send(200, received);
@@ -67,12 +73,24 @@ http.createServer(async (req, res) => {
       mode,
     });
     if (mode === 'fail') return send(500, { detail: 'stub failure' });
+    if (mode === 'fail-from-2' && received.filter(x => x.url === req.url && x.mode === mode).length >= 2) {
+      return send(500, { detail: 'stub failure' });
+    }
+    if (mode === 'drop-once') { mode = 'ok'; return req.socket.destroy(); }
+    const ids = Array.from({ length: fileCount }, () => `stub-file-${++counter}`);
+    ids.forEach(id => known.add(id));
     return send(200, {
-      files: Array.from({ length: fileCount }, (_, i) => ({
-        file_id: `stub-file-${i + 1}`,
+      files: ids.map((id, i) => ({
+        file_id: id,
         metadata: { title: metadata?.[i]?.title || `Stub ${i + 1}`, artist: metadata?.[i]?.artist || 'StubArtist' },
       })),
     });
+  }
+
+  if (req.url.startsWith('/api/importer/lookup/')) {
+    const id = req.url.split('/').pop();
+    received.push({ url: req.url, mode });
+    return known.has(id) ? send(200, { file_id: id, lookup_result: null }) : send(404, { detail: 'Fichier non trouvé' });
   }
 
   if (req.url === '/api/importer/import') {

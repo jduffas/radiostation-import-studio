@@ -53,7 +53,7 @@ async function j(url, opts) {
   const srv = spawn('node', ['main.js'], {
     cwd: APP_DIR,
     stdio: ['ignore', 'inherit', 'inherit'],
-    env: { ...process.env, PORT: String(PORT), HOME, TMPDIR: TMP, PATH: `${BIN}:${process.env.PATH}` },
+    env: { ...process.env, PORT: String(PORT), HOME, TMPDIR: TMP, PATH: `${BIN}:${process.env.PATH}`, UPLOAD_RETRY_MS: '100,100,100' },
   });
   const cleanup = () => { try { srv.kill(); } catch {} try { stub.kill(); } catch {} };
   process.on('exit', cleanup);
@@ -244,8 +244,11 @@ async function j(url, opts) {
   s = await j(`${BASE}/files/finish`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items }) });
   check('/files/finish retry → 200 + 2 file_ids', s.status === 200 && (s.body.file_ids || []).length === 2, JSON.stringify(s.body));
   last = (await j(`${STUB}/_last`)).body;
-  const up = last.find(x => x.url === '/api/importer/upload-with-metadata' && x.mode === 'ok');
-  check('/files/finish: multipart 2 fichiers + metadata', up && up.fileCount === 2 && Array.isArray(up.metadata) && up.metadata[0].title === 'Nice Song', JSON.stringify(up && { fileCount: up.fileCount, metadata: up.metadata }));
+  const ups = last.filter(x => x.url === '/api/importer/upload-with-metadata' && x.mode === 'ok');
+  const up = ups[0];
+  check('/files/finish: un titre par requête, chacun avec sa fiche', ups.length === 2 && ups.every(x => x.fileCount === 1 && x.metadata?.length === 1)
+    && ups[0].metadata[0].title === 'Nice Song' && ups[1].metadata[0].title === 'Padded', JSON.stringify(ups.map(x => [x.fileCount, x.metadata])));
+  check('/files/finish: identifiants dans l\'ordre', new Set(s.body.file_ids).size === 2 && s.body.files_metadata[1].title === 'Padded', JSON.stringify(s.body));
   check('/files/finish: Bearer token transmis', up && up.auth === 'Bearer tok-123', up && up.auth);
   check('/files/finish: nom de fichier basé titre + ext', up && up.filenames[0] === 'Nice Song.wav', up && JSON.stringify(up.filenames));
   await sleep(300); // nettoyage post-réponse
@@ -255,6 +258,46 @@ async function j(url, opts) {
   check('/files/finish re-POST après succès → 400', s.status === 400, JSON.stringify(s));
   s = await j(`${BASE}/files/finish`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: [] }) });
   check('/files/finish items vide → 400', s.status === 400);
+
+  // ── Envoi interrompu : seuls les titres manquants repartent, rien n'est effacé avant la fin ──
+  const uploads = async () => (await j(`${STUB}/_last`)).body.filter(x => x.url === '/api/importer/upload-with-metadata').map(x => x.metadata[0].title);
+  const setMode = m => j(`${STUB}/_mode`, { method: 'POST', body: JSON.stringify({ mode: m }) });
+  const reset = () => j(`${STUB}/_reset`, { method: 'POST', body: '{}' });
+  const album = async () => {
+    const its = [];
+    for (const t of ['Un', 'Deux', 'Trois']) {
+      const u = await j(`${BASE}/files/upload`, { method: 'POST', body: mkFd(`X - ${t}.wav`, wavBuf) });
+      its.push({ file_id: u.body.file_id, title: t, artist: 'X' });
+    }
+    return its;
+  };
+  const finish = its => j(`${BASE}/files/finish`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: its }) });
+  let its = await album();
+  await reset(); await setMode('fail-from-2');
+  s = await finish(its);
+  check('album : 2e titre refusé → 502, titre nommé', s.status === 502 && /Titre 2 sur 3/.test(s.body.error), JSON.stringify(s));
+  const still = await Promise.all(its.map(async it => (await fetch(`${BASE}/files/preview/${it.file_id}`)).status));
+  check('album interrompu : les 3 fichiers sont gardés', still.join() === '200,200,200', still.join());
+  await reset(); await setMode('ok');
+  s = await finish(its);
+  let sent = await uploads();
+  check('nouvel essai : seulement les 2 manquants', s.status === 200 && sent.join() === 'Deux,Trois' && new Set(s.body.file_ids).size === 3, `${sent} ${JSON.stringify(s.body)}`);
+
+  its = await album();
+  await reset(); await setMode('fail-from-2');
+  await finish(its);
+  await j(`${STUB}/_restart`, { method: 'POST', body: '{}' });
+  await reset(); await setMode('ok');
+  s = await finish(its);
+  sent = await uploads();
+  check('station redémarrée entre-temps : tout repart', s.status === 200 && sent.join() === 'Un,Deux,Trois', String(sent));
+
+  its = await album();
+  await reset(); await setMode('drop-once');
+  s = await finish(its);
+  sent = await uploads();
+  check('liaison coupée une fois : le titre repart tout seul', s.status === 200 && sent.join() === 'Un,Un,Deux,Trois', String(sent));
+  await setMode('ok');
 
   // ── /files/finish : désalignement index si un file_id est inconnu ──
   s = await j(`${BASE}/files/upload`, { method: 'POST', body: mkFd('B - Song B.wav', wavBuf) });

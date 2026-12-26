@@ -43,6 +43,9 @@ Réglages : `~/.radiostation-import-studio/settings.json` (contient le jeton d'a
 - **Ne jamais normaliser** : l'app mesure (`measureLoudness()`) et envoie `loudness_lufs` +
   `true_peak_dbtp` ; RadioStation applique le gain à la diffusion (`docs/PLAN-GAIN-PAR-TITRE.md`
   du serveur). Un fichier modifié dans l'éditeur est remesuré avant l'envoi.
+- **Un titre par requête** vers `/api/importer/upload-with-metadata` (`uploadToBackend`) : Cloudflare refuse plus de
+  100 Mo d'un coup. Un nouvel essai ne renvoie que les titres manquants, après avoir vérifié que la station n'a pas
+  oublié les autres (elle les garde en mémoire). Ne jamais effacer un fichier avant que tout soit reçu.
 - WKWebView n'affiche ni `alert()` ni sélecteur de fichiers sans méthode dédiée du
   `WKUIDelegate`. Dans l'interface, utiliser `notify()`.
 - État du rip : `idle → detecting → ripping → measuring → trimming → uploading → done | error` ;
