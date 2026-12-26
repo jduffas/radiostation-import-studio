@@ -2,7 +2,7 @@
 
 Ce fichier guide Claude Code (claude.ai/code) pour ce dépôt. Répondre en français.
 
-**RadioStation Import Studio** (ex-« CD Ripper », renommé en v1.6) : application de bureau qui
+**Duffas Import** (ex-« CD Ripper » puis « RadioStation Import Studio », renommé le 26/12/2026) : application de bureau qui
 importe des CD audio ou des fichiers locaux vers un serveur RadioStation, avec montage, volume,
 fondus, cue points et zone de jingle. Le dossier local garde l'ancien nom ; le dépôt GitHub
 s'appelle désormais `jduffas/radiostation-import-studio` (l'ancienne URL redirige).
@@ -61,6 +61,13 @@ joue le parcours CD complet avec un faux `cdparanoia` : aucun lecteur requis. La
 (`tests.yml`) lance tout sur Ubuntu et macOS.
 
 Non couvert : lecture d'un vrai CD, coquilles natives, `CdReaderWin.cs`.
+
+## Nom
+
+« Duffas Import » partout où l'utilisateur le voit. Gardés exprès (techniques) : dépôt, noms des fichiers publiés
+(`RadioStation-Import-Studio.*`, lus par les stations déjà installées), identifiant du bundle, schéma d'URL, exécutable et
+dossier d'installation Windows. Sur macOS l'app s'appelle désormais `Duffas Import.app` : l'ancienne reste dans
+Applications, le dire dans les notes de version.
 
 ## Build et publication
 

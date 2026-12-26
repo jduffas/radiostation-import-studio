@@ -90,7 +90,7 @@ class TrayApp : ApplicationContext
     private volatile bool _quitting;
 
     private const int    Port          = 19847;
-    private const string AppName       = "RadioStation Import Studio";
+    private const string AppName       = "Duffas Import";
     private const string RegRunKey     = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RegRunValue   = "RadioStationImportStudio";
 
@@ -155,7 +155,7 @@ class TrayApp : ApplicationContext
         importItem.Click += (_, _) => OpenImportWindow();
         menu.Items.Add(importItem);
 
-        var openItem = new ToolStripMenuItem("Ouvrir RadioStation dans le navigateur");
+        var openItem = new ToolStripMenuItem("Ouvrir Duffas dans le navigateur");
         openItem.Click += (_, _) => _ = OpenBrowserAsync();
         menu.Items.Add(openItem);
 
@@ -346,7 +346,7 @@ class TrayApp : ApplicationContext
         var serverUrl = await FetchPairedServerUrlAsync();
         if (string.IsNullOrEmpty(serverUrl))
         {
-            MessageBox.Show("L'application n'est pas encore appairée à RadioStation.", AppName,
+            MessageBox.Show("L'application n'est pas encore appairée à Duffas.", AppName,
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
@@ -526,7 +526,7 @@ class TrayApp : ApplicationContext
     {
         _tray.BalloonTipTitle = AppName;
         _tray.BalloonTipText = success
-            ? "Application connectée à RadioStation."
+            ? "Application connectée à Duffas."
             : "Échec de la connexion — réessayez depuis la page web.";
         _tray.BalloonTipIcon = success ? ToolTipIcon.Info : ToolTipIcon.Error;
         _tray.ShowBalloonTip(4000);
@@ -535,7 +535,7 @@ class TrayApp : ApplicationContext
     private void ShowStartupNotification()
     {
         _tray.BalloonTipTitle = AppName;
-        _tray.BalloonTipText  = "Serveur démarré — vous pouvez importer des CD depuis RadioStation.";
+        _tray.BalloonTipText  = "Serveur démarré — vous pouvez importer des CD depuis Duffas.";
         _tray.BalloonTipIcon  = ToolTipIcon.Info;
         _tray.ShowBalloonTip(4000);
     }
@@ -601,7 +601,7 @@ class ImportWindow : Form
 {
     public ImportWindow(string url)
     {
-        Text = "RadioStation — Import";
+        Text = "Duffas Import";
         Width = 1100;
         Height = 800;
         StartPosition = FormStartPosition.CenterScreen;
@@ -620,7 +620,7 @@ class ImportWindow : Form
             {
                 MessageBox.Show(
                     "Impossible d'initialiser WebView2 (runtime absent ?) :\n" + e.Message,
-                    "RadioStation Import Studio", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    "Duffas Import", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         };
     }

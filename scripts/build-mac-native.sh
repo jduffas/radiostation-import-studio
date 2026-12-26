@@ -9,7 +9,7 @@ NODE_ARCH=$([ "$ARCH" = "arm64" ] && echo "arm64" || echo "x64")
 SWIFT_TARGET=$([ "$ARCH" = "arm64" ] && echo "arm64-apple-macos13.5" || echo "x86_64-apple-macos13.5")
 
 NODE_VERSION="24.24.0"
-APP_NAME="RadioStation Import Studio"
+APP_NAME="Duffas Import"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$SCRIPT_DIR/.."
@@ -58,7 +58,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
     <key>CFBundleIdentifier</key>
     <string>fr.radiostation.import-studio</string>
     <key>CFBundleName</key>
-    <string>RadioStation Import Studio</string>
+    <string>Duffas Import</string>
     <key>CFBundleVersion</key>
     <string>$APP_VERSION</string>
     <key>CFBundleShortVersionString</key>

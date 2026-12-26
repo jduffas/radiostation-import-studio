@@ -4,8 +4,9 @@
 Unicode true
 !include "MUI2.nsh"
 
-Name      "RadioStation Import Studio"
+Name      "Duffas Import"
 OutFile   "..\RadioStation-Import-Studio-Setup.exe"
+; Dossier gardé (ancien nom) : une mise à jour remplace l'installation existante au lieu d'en ajouter une.
 InstallDir "$LOCALAPPDATA\RadioStation Import Studio"
 RequestExecutionLevel user   ; pas besoin de droits admin
 
@@ -64,8 +65,11 @@ Section "Install"
   Call InstallWebView2IfMissing
 
   ; Raccourci Menu Démarrer
-  CreateDirectory "$SMPROGRAMS\RadioStation"
-  CreateShortcut  "$SMPROGRAMS\RadioStation\RadioStation Import Studio.lnk" \
+  ; (raccourci d'avant le changement de nom : retiré)
+  Delete "$SMPROGRAMS\RadioStation\RadioStation Import Studio.lnk"
+  RMDir  "$SMPROGRAMS\RadioStation"
+  CreateDirectory "$SMPROGRAMS\Duffas"
+  CreateShortcut  "$SMPROGRAMS\Duffas\Duffas Import.lnk" \
                   "$INSTDIR\RadioStationImportStudio.exe"
 
   ; Désinstalleur
@@ -75,7 +79,7 @@ Section "Install"
   ; au premier espace et échoue à la lancer — symptôme observé : cliquer "Désinstaller" ouvrait
   ; juste l'explorateur de fichiers à la racine du profil utilisateur au lieu de lancer uninstall.exe.
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RadioStationImportStudio" \
-              "DisplayName" "RadioStation Import Studio"
+              "DisplayName" "Duffas Import"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RadioStationImportStudio" \
               "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RadioStationImportStudio" \
@@ -91,7 +95,7 @@ Section "Install"
 
   ; Schéma d'URL radiostation-importstudio:// (appairage autonome, Phase 2c) — équivalent Windows
   ; du CFBundleURLTypes macOS / protocols electron-builder retirés avec Electron.
-  WriteRegStr HKCU "Software\Classes\radiostation-importstudio" "" "URL:RadioStation Import Studio Pairing"
+  WriteRegStr HKCU "Software\Classes\radiostation-importstudio" "" "URL:Duffas Import Pairing"
   WriteRegStr HKCU "Software\Classes\radiostation-importstudio" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\radiostation-importstudio\shell\open\command" "" \
               '"$INSTDIR\RadioStationImportStudio.exe" "%1"'
@@ -142,8 +146,8 @@ Section "Uninstall"
 
   ; Supprimer les fichiers
   RMDir /r "$INSTDIR"
-  Delete   "$SMPROGRAMS\RadioStation\RadioStation Import Studio.lnk"
-  RMDir    "$SMPROGRAMS\RadioStation"
+  Delete   "$SMPROGRAMS\Duffas\Duffas Import.lnk"
+  RMDir    "$SMPROGRAMS\Duffas"
 
   ; Nettoyer le registre
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "RadioStationImportStudio"

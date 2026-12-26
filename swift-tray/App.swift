@@ -109,12 +109,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         guard let btn = statusItem.button else { return }
 
         if #available(macOS 11.0, *) {
-            btn.image = NSImage(systemSymbolName: "opticaldisc", accessibilityDescription: "RadioStation Import Studio")
+            btn.image = NSImage(systemSymbolName: "opticaldisc", accessibilityDescription: "Duffas Import")
             btn.image?.isTemplate = true
         } else {
             btn.title = "CD"
         }
-        btn.toolTip = "RadioStation Import Studio"
+        btn.toolTip = "Duffas Import"
 
         let menu = NSMenu()
         // Sans ça, AppKit réactive automatiquement tout item ayant une action valide trouvée
@@ -122,7 +122,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         // isEnabled = false manuel de updateItem ci-dessous dès qu'AppKit revalide le menu.
         menu.autoenablesItems = false
 
-        let titleItem = NSMenuItem(title: "RadioStation Import Studio", action: nil, keyEquivalent: "")
+        let titleItem = NSMenuItem(title: "Duffas Import", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 
@@ -141,7 +141,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
             keyEquivalent: ""
         ))
         menu.addItem(NSMenuItem(
-            title: "Ouvrir RadioStation dans le navigateur",
+            title: "Ouvrir Duffas dans le navigateur",
             action: #selector(openRadioStation),
             keyEquivalent: ""
         ))
@@ -203,7 +203,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
                 guard let url else {
                     let alert = NSAlert()
                     alert.messageText = "Application non appairée"
-                    alert.informativeText = "Connectez d'abord cette application à RadioStation depuis le site."
+                    alert.informativeText = "Connectez d'abord cette application à Duffas depuis le site."
                     alert.runModal()
                     return
                 }
@@ -347,7 +347,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered, defer: false
         )
-        window.title = "RadioStation — Import"
+        window.title = "Duffas Import"
         window.contentView = webView
         window.center()
         window.isReleasedWhenClosed = false
@@ -429,8 +429,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
         center.requestAuthorization(options: [.alert]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
-            content.title = "RadioStation Import Studio"
-            content.body  = "Serveur démarré — vous pouvez importer des CD depuis RadioStation."
+            content.title = "Duffas Import"
+            content.body  = "Serveur démarré — vous pouvez importer des CD depuis Duffas."
             let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
             center.add(request)
         }
@@ -520,9 +520,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelega
     private func notifyPairingResult(success: Bool) {
         let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
-        content.title = "RadioStation Import Studio"
+        content.title = "Duffas Import"
         content.body = success
-            ? "Application connectée à RadioStation."
+            ? "Application connectée à Duffas."
             : "Échec de la connexion — réessayez depuis la page web."
         center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }

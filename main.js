@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * RadioStation Import Studio — serveur HTTP local (127.0.0.1:19847)
+ * Duffas Import — serveur HTTP local (127.0.0.1:19847)
  *
  * Lancé par les coquilles natives (Swift / C# / Python) ou à la main : `node main.js`.
  *
@@ -1060,7 +1060,7 @@ function backendRequest(backendUrl, authToken, method, backendPath, { body, head
       });
     });
     req.on('error', reject);
-    req.on('timeout', () => req.destroy(new Error('RadioStation ne répond pas (délai dépassé)')));
+    req.on('timeout', () => req.destroy(new Error('Duffas ne répond pas (délai dépassé)')));
     if (body && typeof body !== 'string') pipeline(body, req).catch(reject);
     else req.end(body);
   });
@@ -2400,7 +2400,7 @@ const server = http.createServer((req, res) => {
 
 server.on('error', e => {
   console.error(e.code === 'EADDRINUSE'
-    ? `Port ${PORT} déjà utilisé : Import Studio est sans doute déjà lancé.`
+    ? `Port ${PORT} déjà utilisé : Duffas Import est sans doute déjà lancé.`
     : `Serveur : ${e.message}`);
   process.exit(1);
 });
@@ -2409,7 +2409,7 @@ server.listen(PORT, '127.0.0.1', () => {
   // Fichiers d'une session précédente abandonnée (jusqu'à ~700 Mo par CD). Seulement une fois
   // le port obtenu : une seconde instance ne doit pas vider ceux de la première.
   fs.rmSync(TMP_DIR, { recursive: true, force: true });
-  console.log(`RadioStation Import Studio v${APP_VERSION} — http://127.0.0.1:${PORT}`);
+  console.log(`Duffas Import v${APP_VERSION} — http://127.0.0.1:${PORT}`);
   console.log(`Plateforme : ${PLATFORM} | ffmpeg bundlé : ${BUNDLED_FFMPEG}`);
   if (PLATFORM === 'win32') console.log(`Lecteur CD : ${getCdDevice()}`);
 });

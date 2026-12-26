@@ -157,7 +157,7 @@ PYICON
 cat > "$APPDIR/radiostation-import-studio.desktop" << 'DESKTOP'
 [Desktop Entry]
 Type=Application
-Name=RadioStation Import Studio
+Name=Duffas Import
 Exec=radiostation-import-studio %u
 Icon=radiostation-import-studio
 Categories=AudioVideo;Audio;

@@ -1,4 +1,4 @@
-// RadioStation Import Studio — interface locale embarquée (Phase 2b « interface embarquée »)
+// Duffas Import — interface locale embarquée (Phase 2b « interface embarquée »)
 //
 // Servie directement par main.js (127.0.0.1:19847) — aucune dépendance réseau au site
 // RadioStation pour l'interface elle-même : détection CD, rip, coupe du silence et cue points
@@ -21,7 +21,7 @@ const $pageTitle = document.getElementById('page-title')
 function updatePageTitle() {
   const label = appMode === 'cd' ? 'Import CD' : appMode === 'files' ? 'Import fichiers' : 'Import'
   const icon = appMode === 'cd' ? '📀' : appMode === 'files' ? '📁' : '📥'
-  document.title = `RadioStation — ${label}`
+  document.title = `Duffas Import — ${label}`
   if ($pageTitle) $pageTitle.textContent = `${icon} ${label}`
   // "Rip rapide" (cdparanoia -Z) ne concerne que la lecture physique d'un CD — masqué hors
   // du mode CD (sélecteur de mode, import fichiers) où il n'a aucun effet.
@@ -286,7 +286,7 @@ function renderNotPaired() {
     <div class="card">
       <div class="card-header">Application non connectée</div>
       <div class="card-body">
-        <p>Cette application doit d'abord être connectée à votre RadioStation, depuis le site :
+        <p>Cette application doit d'abord être connectée à votre station Duffas, depuis le site :
         ouvrez la page d'import CD (<code>/admin/import/cd</code>), cliquez sur
         « Connecter l'application », puis cliquez sur le lien généré.</p>
         <button class="btn" id="btn-retry">Réessayer</button>
@@ -445,7 +445,7 @@ function renderProgress(status) {
     detecting: 'Lecture de la table des matières…',
     ripping: `Rip piste ${currentRipState.currentTrack}/${currentRipState.totalTracks}`,
     measuring: `Mesure du niveau, piste ${currentRipState.currentTrack}/${currentRipState.totalTracks}…`,
-    uploading: 'Envoi des fichiers vers RadioStation…',
+    uploading: 'Envoi des fichiers vers Duffas…',
   }
   $app.innerHTML = `
     <div class="card">
@@ -1264,7 +1264,7 @@ function renderModePanel() {
       aux baisses) ; les fondus ne sont pas prévisualisés.
     </p>
     <p class="hint" id="loudness-info">Niveau du fichier d'origine : ${formatLoudness(editorContext?.initialLoudness)}.
-      Inutile de le corriger : RadioStation règle le niveau à la diffusion, sans modifier le fichier.</p>
+      Inutile de le corriger : Duffas règle le niveau à la diffusion, sans modifier le fichier.</p>
     <div class="panel-row">
       <span class="panel-info">Courbe : <strong>${nPoints}</strong> point(s)</span>
       <button class="btn-ctrl" id="btn-vol-clear" ${nPoints ? '' : 'disabled'}>Effacer la courbe</button>
@@ -2158,7 +2158,7 @@ function renderFinalize() {
           <label>Album <input type="text" data-idx="${i}" class="meta-album" value="${escapeHtml(r.album)}" ${r.status === 'done' ? 'disabled' : ''}></label>
           <label>Année <input type="text" data-idx="${i}" class="meta-year" value="${escapeHtml(String(r.year || ''))}" ${r.status === 'done' ? 'disabled' : ''}></label>
         </div>
-        ${r.status === 'done' ? '<div class="success-box">Envoyé vers RadioStation.</div>' :
+        ${r.status === 'done' ? '<div class="success-box">Envoyé vers Duffas.</div>' :
           `<button class="btn btn-send-track" data-idx="${i}" ${r.status === 'sending' ? 'disabled' : ''}>${r.status === 'sending' ? 'Envoi…' : 'Envoyer cette piste'}</button>`}
       </div>
     </div>`).join('')
@@ -2166,7 +2166,7 @@ function renderFinalize() {
   $app.innerHTML = `
     ${rows}
     ${allDone ? `
-      <div class="success-box">Toutes les pistes ont été envoyées vers RadioStation.</div>
+      <div class="success-box">Toutes les pistes ont été envoyées vers Duffas.</div>
       <button class="btn" id="btn-new-cd">Importer un autre CD</button>
     ` : `<button class="btn" id="btn-send-all">Tout envoyer</button>`}
   `
@@ -2286,7 +2286,7 @@ function renderFilesSelect() {
       <div class="card-body">
         <p class="hint">Sélectionnez ou glissez-déposez un ou plusieurs fichiers audio (mp3,
         wav, flac, m4a…) — coupe du silence, cue points et analyse
-        (BPM/tonalité/loudness/energy) se font ici, avant l'envoi vers RadioStation.</p>
+        (BPM/tonalité/loudness/energy) se font ici, avant l'envoi vers Duffas.</p>
         <div class="metadata-form">
           <label>Type <select id="files-content-type">
             <option value="track" ${filesContentType === 'track' ? 'selected' : ''}>Titre musical</option>
@@ -2642,7 +2642,7 @@ async function finishFilesUpload() {
     toSend.forEach((it, i) => {
       it.backendFileId = fileIds[i] || null
       it.sendStatus = it.backendFileId ? 'pending' : 'error'
-      it.sendError = it.backendFileId ? null : 'Échec de l\'envoi vers RadioStation'
+      it.sendError = it.backendFileId ? null : 'Échec de l\'envoi vers Duffas'
       if (!it.title && metas[i]?.title) it.title = metas[i].title
       if (!it.artist && metas[i]?.artist) it.artist = metas[i].artist
     })
@@ -2655,7 +2655,7 @@ async function finishFilesUpload() {
 
 function renderFilesSend() {
   if (filesFinishing) {
-    $app.innerHTML = '<div class="card"><div class="card-body"><p class="loading">Envoi vers RadioStation…</p></div></div>'
+    $app.innerHTML = '<div class="card"><div class="card-body"><p class="loading">Envoi vers Duffas…</p></div></div>'
     return
   }
 
@@ -2685,7 +2685,7 @@ function renderFilesSend() {
           <label>Année <input type="text" data-idx="${i}" class="fmeta-year" value="${escapeHtml(String(it.year || ''))}" ${it.sendStatus === 'done' ? 'disabled' : ''}></label>` : ''}
         </div>
         <p class="hint">BPM : ${it.bpm ?? '—'} · Tonalité : ${it.key || '—'} · Loudness : ${formatLoudness(it.loudness)}</p>
-        ${it.sendStatus === 'done' ? '<div class="success-box">Envoyé vers RadioStation.</div>' :
+        ${it.sendStatus === 'done' ? '<div class="success-box">Envoyé vers Duffas.</div>' :
           `<button class="btn btn-send-file" data-idx="${i}" ${(it.sendStatus === 'sending' || !it.backendFileId) ? 'disabled' : ''}>${it.sendStatus === 'sending' ? 'Envoi…' : 'Envoyer ce fichier'}</button>`}
       </div>
     </div>`
@@ -2694,9 +2694,9 @@ function renderFilesSend() {
   $app.innerHTML = `
     ${rows}
     ${allDone ? `
-      <div class="success-box">Tous les fichiers ont été envoyés vers RadioStation.</div>
+      <div class="success-box">Tous les fichiers ont été envoyés vers Duffas.</div>
       <button class="btn" id="btn-new-files">Importer d'autres fichiers</button>
-    ` : needsFinishRetry ? `<button class="btn" id="btn-retry-finish">Réessayer l'envoi vers RadioStation</button>`
+    ` : needsFinishRetry ? `<button class="btn" id="btn-retry-finish">Réessayer l'envoi vers Duffas</button>`
       : `<button class="btn" id="btn-send-all-files">Tout envoyer</button>`}
   `
 

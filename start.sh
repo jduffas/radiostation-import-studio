@@ -8,5 +8,5 @@ fi
 
 [ -d node_modules ] || npm ci --omit=dev || exit 1
 
-echo "RadioStation Import Studio — démarrage..."
+echo "Duffas Import — démarrage..."
 node main.js

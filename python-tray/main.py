@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RadioStation Import Studio — tray Linux (pystray + Pillow)"""
+"""Duffas Import — tray Linux (pystray + Pillow)"""
 
 import json
 import os
@@ -33,7 +33,7 @@ from gi.repository import Gtk, WebKit2  # noqa: E402
 # racine du bundle AppImage où se trouvent node, main.js et node_modules.
 # ─────────────────────────────────────────────────────────────────────────────
 
-APP_NAME     = "RadioStation Import Studio"
+APP_NAME     = "Duffas Import"
 PORT         = 19847
 BUNDLE_ID    = "fr.radiostation.import-studio"
 SETTINGS_URL = f"http://127.0.0.1:{PORT}/settings"
@@ -204,7 +204,7 @@ def _open_import_window(icon, item):
         _import_window.present()
         return
 
-    window = Gtk.Window(title="RadioStation — Import")
+    window = Gtk.Window(title="Duffas Import")
     window.set_default_size(1100, 800)
 
     webview = WebKit2.WebView()
@@ -253,7 +253,7 @@ def _handle_pairing_url(url: str, icon=None):
             return
         try:
             icon.notify(
-                "Application connectée à RadioStation." if success
+                "Application connectée à Duffas." if success
                 else "Échec de la connexion — réessayez depuis la page web.",
                 APP_NAME,
             )
@@ -477,7 +477,7 @@ def _build_menu():
         pystray.MenuItem(f"Version {_fetch_app_version()}",   None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Nouvel import…", _open_import_window),
-        pystray.MenuItem("Ouvrir RadioStation dans le navigateur", _open_browser),
+        pystray.MenuItem("Ouvrir Duffas dans le navigateur", _open_browser),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Vérifier la mise à jour", _check_for_update),
         pystray.MenuItem(
@@ -503,7 +503,7 @@ def _on_ready(icon):
     icon.visible = True
     try:
         icon.notify(
-            "Serveur démarré — vous pouvez importer des CD depuis RadioStation.",
+            "Serveur démarré — vous pouvez importer des CD depuis Duffas.",
             APP_NAME,
         )
     except Exception:

@@ -1,5 +1,5 @@
 @echo off
-title RadioStation Import Studio
+title Duffas Import
 cd /d "%~dp0"
 
 where node >nul 2>&1
@@ -14,6 +14,6 @@ if not exist node_modules (
     call npm ci --omit=dev || (pause & exit /b 1)
 )
 
-echo RadioStation Import Studio - demarrage...
+echo Duffas Import - demarrage...
 node main.js
 pause
