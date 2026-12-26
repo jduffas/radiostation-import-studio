@@ -445,7 +445,7 @@ function renderProgress(status) {
     detecting: 'Lecture de la table des matières…',
     ripping: `Rip piste ${currentRipState.currentTrack}/${currentRipState.totalTracks}`,
     measuring: `Mesure du niveau, piste ${currentRipState.currentTrack}/${currentRipState.totalTracks}…`,
-    uploading: 'Envoi des fichiers vers Duffas…',
+    uploading: `Envoi vers Duffas, piste ${currentRipState.currentTrack}/${currentRipState.totalTracks}…`,
   }
   $app.innerHTML = `
     <div class="card">
