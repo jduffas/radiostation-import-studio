@@ -1095,7 +1095,7 @@ async function uploadTrack(backendUrl, authToken, file, meta) {
       if (!sent?.file_id) throw Object.assign(new Error(sent?.error || 'Réponse de la station illisible'), { status: 422 });
       return sent;
     } catch (e) {
-      const transient = !e.status || [502, 503, 504, 520, 522, 524].includes(e.status);
+      const transient = !e.status || [502, 503, 504, 520, 521, 522, 523, 524, 530].includes(e.status);
       if (!transient || attempt >= UPLOAD_RETRY_MS.length) throw e;
       await sleep(UPLOAD_RETRY_MS[attempt]);
     }
