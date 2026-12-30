@@ -2157,6 +2157,7 @@ function renderFinalize() {
           <label>Artiste <input type="text" data-idx="${i}" class="meta-artist" value="${escapeHtml(r.artist)}" ${r.status === 'done' ? 'disabled' : ''}></label>
           <label>Album <input type="text" data-idx="${i}" class="meta-album" value="${escapeHtml(r.album)}" ${r.status === 'done' ? 'disabled' : ''}></label>
           <label>Année <input type="text" data-idx="${i}" class="meta-year" value="${escapeHtml(String(r.year || ''))}" ${r.status === 'done' ? 'disabled' : ''}></label>
+          ${francophoneSelect('meta-franco', i, r.francophone, r.status === 'done')}
         </div>
         ${r.status === 'done' ? '<div class="success-box">Envoyé vers Duffas.</div>' :
           `<button class="btn btn-send-track" data-idx="${i}" ${r.status === 'sending' ? 'disabled' : ''}>${r.status === 'sending' ? 'Envoi…' : 'Envoyer cette piste'}</button>`}
@@ -2175,6 +2176,7 @@ function renderFinalize() {
   document.querySelectorAll('.meta-artist').forEach(el => el.oninput = () => { sendResults[+el.dataset.idx].artist = el.value })
   document.querySelectorAll('.meta-album').forEach(el => el.oninput = () => { sendResults[+el.dataset.idx].album = el.value })
   document.querySelectorAll('.meta-year').forEach(el => el.oninput = () => { sendResults[+el.dataset.idx].year = el.value })
+  document.querySelectorAll('.meta-franco').forEach(el => el.onchange = () => { sendResults[+el.dataset.idx].francophone = el.value })
   document.querySelectorAll('.btn-send-track').forEach(el => {
     el.onclick = () => sendTrack(+el.dataset.idx)
   })
@@ -2200,6 +2202,7 @@ async function sendTrack(i) {
         artist_name: r.artist || 'Unknown',
         album: r.album || undefined,
         year: parseYear(r.year),
+        ...francophoneImportField(r.francophone),
         cue_in_seconds: cue.cueInSeconds,
         intro_seconds: cue.introSeconds || undefined,
         cue_out_seconds: cue.cueOutSeconds,
@@ -2268,6 +2271,18 @@ function hideSendOverlay() {
 // trimMarkers, updateSummary, onRegionMoved — mêmes ids DOM sum-kept/sum-cuein/sum-cueout/
 // time-display, réutilisés tels quels par renderFilesTrimming ci-dessous) plutôt que de les
 // dupliquer, conformément au non-objectif du plan (pas de réimplémentation par flux).
+
+// « Francophone » facultatif : vide = à préciser, la station ne reçoit alors rien. Une station plus ancienne ignore le champ.
+function francophoneSelect(cls, i, value, disabled) {
+  const option = (v, label) => `<option value="${v}" ${(value || '') === v ? 'selected' : ''}>${label}</option>`
+  return `<label>Francophone <select data-idx="${i}" class="${cls}" ${disabled ? 'disabled' : ''}>
+    ${option('', 'À préciser')}${option('oui', 'Oui, chanté en français')}${option('non', 'Non')}
+  </select></label>`
+}
+
+function francophoneImportField(value) {
+  return value ? { is_francophone: value === 'oui' } : {}
+}
 
 function renderFiles() {
   if (filesStep === 'select') return renderFilesSelect()
@@ -2682,7 +2697,8 @@ function renderFilesSend() {
           ${isTrack ? `
           <label>Artiste <input type="text" data-idx="${i}" class="fmeta-artist" value="${escapeHtml(it.artist)}" ${it.sendStatus === 'done' ? 'disabled' : ''}></label>
           <label>Album <input type="text" data-idx="${i}" class="fmeta-album" value="${escapeHtml(it.album)}" ${it.sendStatus === 'done' ? 'disabled' : ''}></label>
-          <label>Année <input type="text" data-idx="${i}" class="fmeta-year" value="${escapeHtml(String(it.year || ''))}" ${it.sendStatus === 'done' ? 'disabled' : ''}></label>` : ''}
+          <label>Année <input type="text" data-idx="${i}" class="fmeta-year" value="${escapeHtml(String(it.year || ''))}" ${it.sendStatus === 'done' ? 'disabled' : ''}></label>
+          ${francophoneSelect('fmeta-franco', i, it.francophone, it.sendStatus === 'done')}` : ''}
         </div>
         <p class="hint">BPM : ${it.bpm ?? '—'} · Tonalité : ${it.key || '—'} · Loudness : ${formatLoudness(it.loudness)}</p>
         ${it.sendStatus === 'done' ? '<div class="success-box">Envoyé vers Duffas.</div>' :
@@ -2704,6 +2720,7 @@ function renderFilesSend() {
   document.querySelectorAll('.fmeta-artist').forEach(el => el.oninput = () => { filesItems[+el.dataset.idx].artist = el.value })
   document.querySelectorAll('.fmeta-album').forEach(el => el.oninput = () => { filesItems[+el.dataset.idx].album = el.value })
   document.querySelectorAll('.fmeta-year').forEach(el => el.oninput = () => { filesItems[+el.dataset.idx].year = el.value })
+  document.querySelectorAll('.fmeta-franco').forEach(el => { el.onchange = () => { filesItems[+el.dataset.idx].francophone = el.value } })
   document.querySelectorAll('.btn-send-file').forEach(el => { el.onclick = () => sendFileItem(+el.dataset.idx) })
   const btnAll = document.getElementById('btn-send-all-files')
   if (btnAll) btnAll.onclick = sendAllFileItems
@@ -2760,6 +2777,7 @@ async function sendFileItem(i) {
           artist_name: it.artist || 'Unknown',
           album: it.album || undefined,
           year: parseYear(it.year),
+          ...francophoneImportField(it.francophone),
           cue_in_seconds: it.cueInSeconds,
           intro_seconds: it.introSeconds || undefined,
           cue_out_seconds: it.cueOutSeconds,

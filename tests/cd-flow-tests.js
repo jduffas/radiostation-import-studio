@@ -112,6 +112,7 @@ esac
   await shot('envoi');
   const ups = (await get(`${STUB}/_last`)).filter(r => r.fileCount && r.mode === 'ok');
   check('un envoi par piste, métadonnées saisies transmises', ups.length === 2 && ups[0].metadata[0].title === '"Heroes"' && ups[1].metadata[0].title === 'Été', JSON.stringify(ups.map(u => u.metadata)));
+  await page.selectOption('.meta-franco[data-idx="0"]', 'oui');
   await page.click('#btn-send-all');
   await page.waitForSelector('#btn-new-cd', { timeout: 15000 });
   // Piste 1 baissée de 3 dB dans l'éditeur → remesurée ; piste 2 telle quelle (-14 LUFS)
@@ -119,6 +120,8 @@ esac
   check('niveau envoyé avec chaque piste, remesuré après montage',
     sent.length === 2 && Math.abs(sent[0].loudness_lufs + 17) < 0.3 && Math.abs(sent[1].loudness_lufs + 14) < 0.3
     && Math.abs(sent[1].true_peak_dbtp - sent[0].true_peak_dbtp - 3) < 0.3, JSON.stringify(sent));
+  check('« Francophone » envoyé seulement s\'il est renseigné',
+    sent[0]?.is_francophone === true && !('is_francophone' in sent[1]), JSON.stringify(sent));
   check('fichiers temporaires supprimés après envoi', !fs.existsSync(path.join(TMP, 'radiostation-import-studio', 'track01.wav')));
 
   // ── CD n°2, inséré aussitôt : ni l'ancien écran, ni l'ancienne table des matières ──

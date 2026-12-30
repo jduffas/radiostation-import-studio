@@ -336,6 +336,8 @@ async function waitUp(url, ms = 8000) {
 
   // Année invalide "abc" → doit être omise du payload (fix parseYear, 16 juil 2026)
   await page.fill('.fmeta-year', 'abc');
+  check('UI fichiers: « Francophone » vide par défaut', (await page.inputValue('.fmeta-franco')) === '');
+  await page.selectOption('.fmeta-franco', 'non');
   // Envoi individuel → succès
   await page.click('.btn-send-file');
   await page.waitForSelector('.success-box', { timeout: 10000 });
@@ -350,6 +352,7 @@ async function waitUp(url, ms = 8000) {
   check('UI fichiers: /import reçu par le backend avec titre + cue', !!imp && imp.payload.title === 'Nice Song' && 'cue_in_seconds' in imp.payload, JSON.stringify(imp?.payload));
   check('UI fichiers: LUFS + crête vraie transmis', typeof imp?.payload.loudness_lufs === 'number' && typeof imp?.payload.true_peak_dbtp === 'number', JSON.stringify(imp?.payload));
   check('UI fichiers: année invalide "abc" omise du payload', !!imp && !('year' in imp.payload), JSON.stringify(imp?.payload));
+  check('UI fichiers: « Francophone : non » transmis', imp?.payload.is_francophone === false, JSON.stringify(imp?.payload));
   check('UI fichiers: BPM transmis si détecté', !!imp && (imp.payload.bpm === undefined || typeof imp.payload.bpm === 'number'), JSON.stringify(imp?.payload.bpm));
 
   // ---- Navigation "Précédent" (2 fichiers) : signalé, on ne pouvait pas revenir en
