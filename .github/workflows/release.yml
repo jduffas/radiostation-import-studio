@@ -126,6 +126,9 @@ jobs:
             Application autonome pour importer des CD audio dans Duffas — coquille native
             par OS (Swift/AppKit, C#/WinForms, Python/pystray), `main.js` (Node) partagé.
 
+            **macOS** : l'application s'appelle désormais `Duffas Import.app`. L'ancienne reste dans
+            Applications : vous pouvez la mettre à la corbeille.
+
             ### Téléchargement
             - **macOS** : `.dmg` — glisser l'app dans Applications
             - **Windows** : `.exe` — installeur standard
