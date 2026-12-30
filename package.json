@@ -1,6 +1,6 @@
 {
   "name": "radiostation-import-studio",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "description": "Duffas Import — import CD vers Duffas, application autonome",
   "author": "Duffas",
   "scripts": {
